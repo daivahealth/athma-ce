@@ -34,7 +34,7 @@ function getProgress(group: TimelineGroupNode): ProgressInfo | undefined {
   if (group.category === 'chemotherapy') {
     if (!group.totalPlanned) return undefined;
     const done = group.completedCount;
-    return { label: 'Progress', fraction: `${done}/${group.totalPlanned}`, percent: (done / group.totalPlanned) * 100 };
+    return { label: 'Cycles', fraction: `${done}/${group.totalPlanned}`, percent: (done / group.totalPlanned) * 100 };
   }
   if (group.plannedFractions) {
     const delivered = group.deliveredFractions ?? 0;
@@ -51,13 +51,13 @@ function statBoxesFor(group: TimelineGroupNode): { label: string; value: string 
   if (group.category === 'chemotherapy') {
     return [
       { label: 'Duration', value: formatDurationRange(group.startDate, group.endDate) },
-      { label: 'Total Dosage', value: group.bsa ? `BSA ${group.bsa} m²` : '—' },
+      { label: 'BSA', value: group.bsa ? `${group.bsa} m²` : '—' },
       {
         label: 'Status',
         value: group.heldOrCancelledCount > 0
           ? `${group.heldOrCancelledCount} held/cancelled`
           : group.totalPlanned && group.completedCount >= group.totalPlanned
-            ? 'Completed cycle'
+            ? 'All cycles completed'
             : 'In progress',
       },
     ];
@@ -70,7 +70,10 @@ function statBoxesFor(group: TimelineGroupNode): { label: string; value: string 
         ? `${group.deliveredFractions ?? 0} / ${group.plannedFractions} fractions`
         : '—',
     },
-    { label: 'Total Dose', value: group.totalDoseGy ? `${group.totalDoseGy} Gy` : '—' },
+    {
+      label: 'Dose Delivered',
+      value: group.totalDoseGy ? `${group.deliveredTotalDoseGy ?? 0} / ${group.totalDoseGy} Gy` : '—',
+    },
   ];
 }
 
@@ -90,7 +93,7 @@ export function TimelineGroupCard({ group, getDeepLink, onView, onDelete, deleti
   // A radiotherapy course is prescribed -> started -> completed (one completed event ends it);
   // a chemo course is active until every planned (or recorded) cycle is completed.
   const isActive = group.category === 'radiation'
-    ? group.completedCount === 0
+    ? group.completedCount === 0 && !group.cancelled
     : group.completedCount < (group.totalPlanned ?? group.sessionCount) && group.heldOrCancelledCount === 0;
 
   return (
@@ -112,7 +115,7 @@ export function TimelineGroupCard({ group, getDeepLink, onView, onDelete, deleti
                 </p>
                 <div className="flex flex-wrap items-center gap-2 mt-1">
                   <Badge variant="secondary" className={cn('text-[10px] px-1.5 py-0 font-semibold uppercase tracking-wide', style.badge)}>
-                    {isActive ? 'Active Course' : `${group.label} Course`}
+                    {isActive ? 'Active Course' : group.cancelled ? 'Cancelled' : `${group.label} Course`}
                   </Badge>
                   {group.heldOrCancelledCount > 0 && (
                     <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-400">

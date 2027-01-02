@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
+import { DOSES_PER_DAY, formulaForUnit } from './dosing';
 
 // Phase-based chemo protocol regimen (schema v2).
 // Mirrors frontend/src/plugins/oncology/lib/protocol-phases.ts — keep in step.
@@ -29,7 +30,10 @@ export interface ProtocolPhaseDrug {
   doseFormula: string;
   infusionDurationMin?: number;
   diluent?: string;
+  /** Cap per administration, in the unit the dose is given in. */
   maxDose?: number;
+  /** Doses given on each treatment day (2 = twice daily); `dose` is per dose. */
+  dosesPerDay?: number;
   doseLevels?: { level: number; dose: number }[];
   overrides?: ProtocolDrugOverride[];
 }
@@ -74,9 +78,11 @@ export function phasesFromLegacy(row: { regimen?: unknown; total_cycles?: number
       unit: r.unit ?? 'mg/m²',
       route: r.route ?? 'IV',
       days: toDays(r.day),
-      doseFormula: r.doseFormula ?? 'bsa',
+      doseFormula: r.doseFormula ?? formulaForUnit(r.unit ?? 'mg/m²') ?? 'bsa',
       infusionDurationMin: optNum(r.infusionDurationMin),
       diluent: r.diluent ?? undefined,
+      maxDose: optNum(r.maxDose),
+      dosesPerDay: optNum(r.dosesPerDay),
     })),
   }];
 }
@@ -89,6 +95,8 @@ export function normalizeProtocolRow<T extends Record<string, any>>(row: T): T &
   const supportive_care = row.supportive_care ?? row.supportiveCare ?? [];
   return { ...row, phases, supportive_care };
 }
+
+const FORMULA_LABEL: Record<string, string> = { bsa: 'body surface area', weight: 'weight', auc: 'AUC (Calvert)', fixed: 'flat dose' };
 
 /** Sanitises and validates client-supplied phases; throws 400 on clinical-shape errors. */
 export function parsePhases(input: unknown): ProtocolPhase[] {
@@ -106,6 +114,18 @@ export function parsePhases(input: unknown): ProtocolPhase[] {
         const drug = String(d.drug).trim();
         const dose = Number(d.dose);
         const days = toNums(d.days);
+        const unit = String(d.unit ?? 'mg/m²').trim();
+        const formula = formulaForUnit(unit);
+        if (!formula) errors.push(`${name} · ${drug}: unit "${unit}" is not supported`);
+        else if (d.doseFormula && d.doseFormula !== formula) {
+          errors.push(`${name} · ${drug}: ${unit} is dosed by ${FORMULA_LABEL[formula]}, not ${FORMULA_LABEL[d.doseFormula as string] ?? d.doseFormula}`);
+        }
+        const dosesPerDay = optNum(d.dosesPerDay);
+        if (dosesPerDay !== undefined && !(DOSES_PER_DAY as readonly number[]).includes(dosesPerDay)) {
+          errors.push(`${name} · ${drug}: doses per day must be one of ${DOSES_PER_DAY.join(', ')}`);
+        }
+        const maxDose = optNum(d.maxDose);
+        if (maxDose !== undefined && !(maxDose > 0)) errors.push(`${name} · ${drug}: maximum dose must be > 0`);
         if (!(dose > 0)) errors.push(`${name} · ${drug}: dose must be > 0`);
         if (!days.length) errors.push(`${name} · ${drug}: at least one day is required`);
         const overrides: ProtocolDrugOverride[] = (Array.isArray(d.overrides) ? d.overrides : [])
@@ -119,6 +139,10 @@ export function parsePhases(input: unknown): ProtocolPhase[] {
             note: o?.note ? String(o.note) : undefined,
           }))
           .filter((o: ProtocolDrugOverride) => o.cycles.length);
+        for (const o of overrides) {
+          // A cycle may change the amount, never how the dose is calculated
+          if (o.unit && formula && formulaForUnit(o.unit) !== formula) errors.push(`${name} · ${drug}: override unit "${o.unit}" does not match ${unit}`);
+        }
         for (const day of [...days, ...overrides.flatMap((o) => o.days ?? [])]) {
           if (day > cycleDurationDays) { errors.push(`${name} · ${drug}: day ${day} exceeds the ${cycleDurationDays}-day cycle`); break; }
         }
@@ -128,13 +152,14 @@ export function parsePhases(input: unknown): ProtocolPhase[] {
           id: typeof d.id === 'string' && d.id ? d.id : randomUUID(),
           drug,
           dose,
-          unit: d.unit ?? 'mg/m²',
+          unit,
           route: d.route ?? 'IV',
           days,
-          doseFormula: d.doseFormula ?? 'bsa',
+          doseFormula: formula ?? 'bsa',
           infusionDurationMin: optNum(d.infusionDurationMin),
           diluent: d.diluent || undefined,
-          maxDose: optNum(d.maxDose),
+          maxDose,
+          dosesPerDay,
           doseLevels: (Array.isArray(d.doseLevels) ? d.doseLevels : [])
             .map((l: any) => ({ level: Number(l?.level), dose: Number(l?.dose) }))
             .filter((l: { level: number; dose: number }) => l.level < 0 && l.dose > 0),
@@ -149,7 +174,7 @@ export function parsePhases(input: unknown): ProtocolPhase[] {
     };
   });
   if (!phases.length) errors.push('at least one phase is required');
-  if (errors.length) throw new BadRequestException({ message: 'Invalid protocol phases', errors });
+  if (errors.length) throw new BadRequestException({ message: errors.join('; '), errors });
   return phases;
 }
 
@@ -160,40 +185,9 @@ export function deriveLegacyColumns(phases: ProtocolPhase[]) {
       drug: d.drug, dose: d.dose, unit: d.unit, route: d.route,
       day: d.days.length === 1 ? d.days[0] : d.days,
       doseFormula: d.doseFormula, infusionDurationMin: d.infusionDurationMin, diluent: d.diluent,
-      phase: ph.name,
+      maxDose: d.maxDose, dosesPerDay: d.dosesPerDay, phase: ph.name,
     }))),
     totalCycles: phases.reduce((s, ph) => s + ph.cycles, 0),
     cycleDurationDays: phases[0].cycleDurationDays,
   };
-}
-
-/** Drugs (with cycle-specific dose/days applied, omitted ones removed) for an absolute cycle. */
-export function regimenForCycle(phases: ProtocolPhase[], cycle: number) {
-  let start = 1;
-  for (const ph of phases) {
-    if (cycle >= start && cycle < start + ph.cycles) {
-      const pc = cycle - start + 1;
-      return ph.drugs.flatMap((d) => {
-        let dose = d.dose; let unit = d.unit; let days = d.days; let omit = false; let note: string | undefined;
-        let infusionDurationMin = d.infusionDurationMin;
-        for (const o of d.overrides ?? []) {
-          if (!o.cycles.includes(pc)) continue;
-          if (o.dose != null) dose = o.dose;
-          if (o.unit) unit = o.unit;
-          if (o.days?.length) days = o.days;
-          if (o.infusionDurationMin != null) infusionDurationMin = o.infusionDurationMin;
-          if (o.omit != null) omit = o.omit;
-          if (o.note) note = o.note;
-        }
-        if (omit) return [];
-        return [{
-          drug: d.drug, dose, unit, route: d.route, day: days.length === 1 ? days[0] : days,
-          doseFormula: d.doseFormula, infusionDurationMin, diluent: d.diluent,
-          maxDose: d.maxDose, phase: ph.name, phaseCycle: pc, note,
-        }];
-      });
-    }
-    start += ph.cycles;
-  }
-  return null;
 }

@@ -1,6 +1,6 @@
 import type { ProtocolPhase } from '@/plugins/oncology/types';
 import {
-  buildMatrix, buildRelativeSchedule, flattenToRegimen, formatNumberList, parseNumberList,
+  buildMatrix, buildRelativeSchedule, cleanPhases, flattenToRegimen, formatNumberList, parseNumberList,
   phasesFromLegacy, resolveCycle, setCycleOverride, totalCycles, validatePhases,
 } from './protocol-phases';
 
@@ -93,7 +93,29 @@ describe('protocol phases', () => {
   it('parses and formats number lists', () => {
     expect(parseNumberList('1-4, 8 ,15')).toEqual([1, 2, 3, 4, 8, 15]);
     expect(parseNumberList('3–1')).toEqual([1, 2, 3]);
+    expect(parseNumberList('1 - 4; 8')).toEqual([1, 2, 3, 4, 8]);
+    expect(parseNumberList('')).toEqual([]);
     expect(formatNumberList([1, 2, 3, 4, 8, 15])).toBe('1–4, 8, 15');
     expect(formatNumberList([1, 2])).toBe('1, 2');
+  });
+
+  it('rejects a day list it cannot read instead of dropping part of it', () => {
+    for (const text of ['1, x', 'D1', '0', '1-', '1.5', '900']) expect(parseNumberList(text)).toBeUndefined();
+    const phases = [{ ...acT[0], drugs: [drug('x', 'X', 1, { days: [NaN] })] }];
+    expect(validatePhases(phases).some((e) => e.includes('1, 8 or 1-4'))).toBe(true);
+    expect(buildRelativeSchedule(phases)).toEqual([]);
+  });
+
+  it('takes the calculation from the unit when saving', () => {
+    const [phase] = cleanPhases([{ ...acT[0], drugs: [drug('h', 'Heparin', 80, { unit: 'units/kg', doseFormula: 'fixed' })] }]);
+    expect(phase.drugs[0].doseFormula).toBe('weight');
+    expect(validatePhases([{ ...acT[0], drugs: [drug('h', 'H', 1, { unit: 'drops' })] }])[0]).toContain('"drops" is not supported');
+  });
+
+  it('keeps doses per day and the maximum dose through the legacy columns', () => {
+    const line = drug('c', 'Capecitabine', 1250, { dosesPerDay: 2, maxDose: 2000 });
+    const [item] = flattenToRegimen([{ ...acT[0], drugs: [line] }]);
+    expect(item).toMatchObject({ dosesPerDay: 2, maxDose: 2000 });
+    expect(phasesFromLegacy({ regimen: [item], total_cycles: 1, cycle_duration_days: 21 })[0].drugs[0]).toMatchObject({ dosesPerDay: 2, maxDose: 2000 });
   });
 });

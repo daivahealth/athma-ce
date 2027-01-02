@@ -1,7 +1,8 @@
 import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '@zeal/database-clinical';
 import { RequestContext } from '@zeal/shared-utils';
-import { deriveLegacyColumns, normalizeProtocolRow, parsePhases, regimenForCycle } from './protocol-phases';
+import { assertAdministrationComplete, assertPreparationComplete, orderedDrugs } from './administration-rules';
+import { deriveLegacyColumns, normalizeProtocolRow, parsePhases } from './protocol-phases';
 import {
   ChemoOrderRuleError,
   ChemoOrderSnapshot,
@@ -15,6 +16,21 @@ import {
   assertCanVerify,
   resolveInitialStatus,
 } from './chemo-order-rules';
+import {
+  DEFAULT_MIN_GAP_HOURS,
+  doseMismatch,
+  doseTolerance,
+  isIsoDate,
+  isTreatmentDate,
+  parsePattern,
+  planFractions,
+  plannedEndDate,
+  sessionsPerDay,
+  shiftDate,
+  techniqueFits,
+  treatmentDates,
+  type SchedulePattern,
+} from './fraction-schedule';
 import { OncologySettingsService } from './oncology-settings';
 import { ilikeAny, likePattern, PATIENT_SEARCH_COLUMNS } from './pagination';
 import {
@@ -26,6 +42,38 @@ import {
   isCancerIcdCode,
   isCandidateSourceType,
 } from './registry-candidates';
+import { buildUpdate, type UpdateColumn } from './sql-update';
+import { checkStaging, tnmLabel } from './staging-rules';
+import {
+  OncologyRuleError,
+  TUMOR_BOARD_STATUSES,
+  assertDecisionComplete,
+  checkCarePlanTransition,
+  requireReason,
+  statusChange,
+} from './status-rules';
+import {
+  applyDoseAdjustments,
+  buildOrderItems,
+  doseAdjustmentsFor,
+  locateCycle,
+  parseDoseAdjustments,
+  resolveBsa,
+  snapshotOf,
+  treatmentDaysOfCycle,
+  undosedItems,
+  type PatientMeasures,
+  type ProtocolSnapshot,
+  type TreatmentItem,
+} from './treatment-schedule';
+
+const num = (v: unknown): number | null => (v === null || v === undefined || v === '' ? null : Number(v));
+const isoDay = (v: unknown): string => (v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? '').slice(0, 10));
+
+/** An order from a treatment schedule can move forward only while its schedule is active. */
+const PLAN_ACTIVE_SQL = `NOT EXISTS (
+  SELECT 1 FROM plugin_oncology.treatment_plans tp
+  WHERE tp.id = chemo_orders.treatment_plan_id AND tp.status <> 'active')`;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -68,12 +116,12 @@ export class OncologyService {
     return id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
   }
 
-  /** Runs a chemo-order rule guard, surfacing rule violations as 400s. */
+  /** Runs a rule guard, surfacing rule violations as 400s. */
   private rule<T>(fn: () => T): T {
     try {
       return fn();
     } catch (err) {
-      if (err instanceof ChemoOrderRuleError) throw new BadRequestException(err.message);
+      if (err instanceof ChemoOrderRuleError || err instanceof OncologyRuleError) throw new BadRequestException(err.message);
       throw err;
     }
   }
@@ -165,23 +213,56 @@ export class OncologyService {
         event.severity ?? 'info',
         userId,
       );
-    } catch {
-      // Timeline logging is non-blocking — do not fail the primary operation
+    } catch (err) {
+      // Timeline logging is non-blocking — do not fail the primary operation, but leave a trace
+      this.logger.error(`Timeline event '${event.eventType}' for ${event.sourceEntity ?? 'manual'} ${event.sourceId ?? ''} was not recorded: ${(err as Error).message}`);
     }
   }
 
-  /** Used to enrich chemo timeline event metadata with the protocol's planned cycle count. */
-  private async getProtocolTotalCycles(tenantId: string, protocolId: string | null | undefined): Promise<number | null> {
-    if (!protocolId) return null;
+  /**
+   * Brings a record's timeline event up to date after the record was edited. The
+   * earlier version is kept in metadata.history, so the change stays visible.
+   * Nothing is written when the event already says the same.
+   */
+  private async amendTimelineEvent(event: {
+    sourceId: string; eventType: string; title: string; eventDate?: Date | string | undefined; metadata: Record<string, unknown>;
+  }): Promise<void> {
     try {
-      const rows = await this.prisma.$queryRawUnsafe<{ total_cycles: number }[]>(
-        `SELECT total_cycles FROM plugin_oncology.chemo_protocols WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-        protocolId, tenantId,
+      await this.prisma.$executeRawUnsafe(
+        `UPDATE plugin_oncology.cancer_timeline_events SET
+           title = $4,
+           event_date = COALESCE($5::timestamptz, event_date),
+           metadata = metadata || $6::jsonb || jsonb_build_object(
+             'amended', true,
+             'history', COALESCE(metadata->'history', '[]'::jsonb) || jsonb_build_array(jsonb_build_object(
+               'title', title, 'eventDate', event_date, 'replacedAt', NOW(), 'replacedBy', $7::text)))
+         WHERE id = (
+           SELECT id FROM plugin_oncology.cancer_timeline_events
+           WHERE tenant_id = $1::uuid AND source_id = $2::uuid AND event_type = $3
+           ORDER BY created_at DESC LIMIT 1)
+           AND (title <> $4 OR event_date <> COALESCE($5::timestamptz, event_date) OR NOT (metadata @> $6::jsonb))`,
+        this.getTenantId(), event.sourceId, event.eventType, event.title,
+        event.eventDate instanceof Date ? event.eventDate.toISOString() : event.eventDate ?? null,
+        JSON.stringify(event.metadata), this.getCurrentUserId(),
       );
-      return rows[0]?.total_cycles ?? null;
-    } catch {
-      return null;
+    } catch (err) {
+      this.logger.error(`Timeline event '${event.eventType}' for ${event.sourceId} was not amended: ${(err as Error).message}`);
     }
+  }
+
+  /** Updates only the fields sent (null clears a field) and returns the row. */
+  private async updateRow(
+    table: string, id: string, data: Record<string, unknown>, columns: Record<string, UpdateColumn>,
+    extra: { set?: string[]; params?: unknown[]; where?: string } = {},
+  ): Promise<Record<string, any> | undefined> {
+    const params: unknown[] = [id, this.getTenantId(), ...(extra.params ?? [])];
+    const sets = [...(extra.set ?? []), ...this.rule(() => buildUpdate(data, columns, params))];
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `UPDATE plugin_oncology.${table} SET ${[...sets, 'updated_at = NOW()'].join(', ')}
+       WHERE id = $1::uuid AND tenant_id = $2::uuid ${extra.where ? `AND ${extra.where}` : ''} RETURNING *`,
+      ...params,
+    );
+    return rows[0];
   }
 
   // ============================================
@@ -330,65 +411,45 @@ export class OncologyService {
       title: `Diagnosed: ${r.cancer_type}`,
       sourceEntity: 'cancer_diagnosis',
       sourceId: r.id,
-      metadata: {
-        cancerType: r.cancer_type,
-        primarySite: r.primary_site,
-        clinicalStatus: r.clinical_status,
-        metastaticStatus: r.metastatic_status,
-        grade: r.grade,
-      },
+      metadata: this.diagnosisEventMetadata(r),
       severity: 'milestone',
     });
     return r;
   }
 
   async updateCancerDiagnosis(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    await this.getCancerDiagnosis(id);
+    const r = await this.updateRow('cancer_diagnoses', id, data, {
+      cancerType: { column: 'cancer_type', required: 'Cancer type' },
+      primarySite: { column: 'primary_site', required: 'Primary site' },
+      primarySiteCode: { column: 'primary_site_code' },
+      laterality: { column: 'laterality' },
+      histologyMorphology: { column: 'histology_morphology' },
+      morphologyCode: { column: 'morphology_code' },
+      icdCode: { column: 'icd_code' },
+      snomedCode: { column: 'snomed_code' },
+      diagnosisDate: { column: 'diagnosis_date', cast: 'date', required: 'Diagnosis date' },
+      clinicalStatus: { column: 'clinical_status', required: 'Clinical status' },
+      verificationStatus: { column: 'verification_status', required: 'Verification status' },
+      grade: { column: 'grade' },
+      metastaticStatus: { column: 'metastatic_status', required: 'Metastatic status' },
+      isRecurrence: { column: 'is_recurrence', required: 'Recurrence' },
+      biomarkers: { column: 'biomarkers', cast: 'jsonb', required: 'Biomarkers' },
+      ecogAtDiagnosis: { column: 'ecog_at_diagnosis' },
+      notes: { column: 'notes' },
+    });
+    if (!r) throw new NotFoundException(`Cancer diagnosis '${id}' not found`);
+    await this.amendTimelineEvent({
+      sourceId: r.id, eventType: 'diagnosis', title: `Diagnosed: ${r.cancer_type}`, eventDate: r.diagnosis_date,
+      metadata: this.diagnosisEventMetadata(r),
+    });
+    return r;
+  }
 
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.cancer_diagnoses SET
-        cancer_type = COALESCE($3, cancer_type),
-        primary_site = COALESCE($4, primary_site),
-        primary_site_code = COALESCE($5, primary_site_code),
-        laterality = COALESCE($6, laterality),
-        histology_morphology = COALESCE($7, histology_morphology),
-        morphology_code = COALESCE($8, morphology_code),
-        icd_code = COALESCE($9, icd_code),
-        snomed_code = COALESCE($10, snomed_code),
-        diagnosis_date = COALESCE($11::date, diagnosis_date),
-        clinical_status = COALESCE($12, clinical_status),
-        verification_status = COALESCE($13, verification_status),
-        grade = COALESCE($14, grade),
-        metastatic_status = COALESCE($15, metastatic_status),
-        is_recurrence = COALESCE($16, is_recurrence),
-        biomarkers = COALESCE($17::jsonb, biomarkers),
-        ecog_at_diagnosis = COALESCE($18, ecog_at_diagnosis),
-        notes = COALESCE($19, notes),
-        updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid
-      RETURNING *`,
-      id,
-      tenantId,
-      data.cancerType ?? null,
-      data.primarySite ?? null,
-      data.primarySiteCode ?? null,
-      data.laterality ?? null,
-      data.histologyMorphology ?? null,
-      data.morphologyCode ?? null,
-      data.icdCode ?? null,
-      data.snomedCode ?? null,
-      data.diagnosisDate ?? null,
-      data.clinicalStatus ?? null,
-      data.verificationStatus ?? null,
-      data.grade ?? null,
-      data.metastaticStatus ?? null,
-      data.isRecurrence ?? null,
-      data.biomarkers ? JSON.stringify(data.biomarkers) : null,
-      data.ecogAtDiagnosis ?? null,
-      data.notes ?? null,
-    );
-    return results[0];
+  private diagnosisEventMetadata(r: Record<string, any>) {
+    return {
+      cancerType: r.cancer_type, primarySite: r.primary_site, clinicalStatus: r.clinical_status,
+      metastaticStatus: r.metastatic_status, grade: r.grade,
+    };
   }
 
   // ============================================
@@ -1298,50 +1359,70 @@ export class OncologyService {
     return results[0];
   }
 
+  /** Validated, coded staging values; a stage that contradicts T/N/M needs an override reason. */
+  private codedStaging(input: Record<string, unknown>, cancerType: string, overrideReason: unknown) {
+    const { values, errors, conflicts } = checkStaging(input, cancerType);
+    if (errors.length) throw new BadRequestException(errors.join('; '));
+    const reason = typeof overrideReason === 'string' ? overrideReason.trim() : '';
+    if (conflicts.length && !reason) {
+      throw new BadRequestException(`${conflicts.join('; ')}. Correct the staging, or give a reason for recording it this way`);
+    }
+    return { ...values, stageOverrideReason: conflicts.length ? reason : null };
+  }
+
+  private stagingEvent(r: Record<string, any>) {
+    const label = [
+      r.stage_group && `Stage ${r.stage_group}`,
+      r.t_category && tnmLabel('T', r.t_category), r.n_category && tnmLabel('N', r.n_category), r.m_category && tnmLabel('M', r.m_category),
+    ].filter(Boolean).join(' ');
+    return {
+      title: `Staged: ${r.staging_system}${label ? ` — ${label}` : ''}`,
+      metadata: {
+        stagingSystem: r.staging_system, stagingEdition: r.staging_edition, stagingType: r.staging_type, stageGroup: r.stage_group,
+        tCategory: r.t_category, nCategory: r.n_category, mCategory: r.m_category,
+      },
+    };
+  }
+
   async createStaging(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
 
-    if (!data.cancerDiagnosisId) {
-      throw new BadRequestException('cancerDiagnosisId is required');
-    }
-
-    const diagExists = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id, patient_id FROM plugin_oncology.cancer_diagnoses WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+    if (!data.cancerDiagnosisId) throw new BadRequestException('cancerDiagnosisId is required');
+    if (!data.stagingDate) throw new BadRequestException('stagingDate is required');
+    const diag = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT id, patient_id, cancer_type FROM plugin_oncology.cancer_diagnoses WHERE id = $1::uuid AND tenant_id = $2::uuid`,
       data.cancerDiagnosisId, tenantId,
     );
-    if (!diagExists.length) {
-      throw new NotFoundException(`Cancer diagnosis '${data.cancerDiagnosisId}' not found`);
-    }
-
-    // patient_id is always derived from the linked diagnosis — never sent by the client
-    const patientId = data.patientId ?? diagExists[0].patient_id;
+    if (!diag.length) throw new NotFoundException(`Cancer diagnosis '${data.cancerDiagnosisId}' not found`);
+    const coded = this.codedStaging(data, diag[0].cancer_type, data.stageOverrideReason);
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `INSERT INTO plugin_oncology.tumor_staging (
         id, tenant_id, cancer_diagnosis_id, patient_id, encounter_id, provider_id,
         staging_system, staging_edition, staging_type,
-        stage_group, t_category, n_category, m_category,
+        stage_group, t_category, n_category, m_category, stage_override_reason,
         body_site, grade, histology,
         staging_date, status, notes, created_at, updated_at
       ) VALUES (
         gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid,
         $6, $7, $8,
-        $9, $10, $11, $12,
-        $13, $14, $15,
-        $16::date, $17, $18, NOW(), NOW()
+        $9, $10, $11, $12, $13,
+        $14, $15, $16,
+        $17::date, $18, $19, NOW(), NOW()
       ) RETURNING *`,
       tenantId,
       data.cancerDiagnosisId,
-      patientId,
+      diag[0].patient_id, // always the diagnosis's patient, never client-supplied
       data.encounterId ?? null,
-      data.providerId ?? null,
-      data.stagingSystem,
-      data.stagingEdition ?? null,
+      data.providerId ?? this.getCurrentUserId(),
+      coded.stagingSystem,
+      coded.stagingEdition,
       data.stagingType ?? 'clinical',
-      data.stageGroup ?? null,
-      data.tCategory ?? null,
-      data.nCategory ?? null,
-      data.mCategory ?? null,
+      coded.stageGroup,
+      coded.tCategory,
+      coded.nCategory,
+      coded.mCategory,
+      coded.stageOverrideReason,
       data.bodySite ?? null,
       data.grade ?? null,
       data.histology ?? null,
@@ -1350,23 +1431,14 @@ export class OncologyService {
       data.notes ?? null,
     );
     const r = results[0];
-    const stageLabel = [r.stage_group, r.t_category && `T${r.t_category}`, r.n_category && `N${r.n_category}`, r.m_category && `M${r.m_category}`].filter(Boolean).join(' ');
     await this.logTimelineEvent({
       patientId: r.patient_id,
       cancerDiagnosisId: r.cancer_diagnosis_id,
       eventType: 'staging',
       eventDate: r.staging_date ?? r.created_at,
-      title: `Staged: ${r.staging_system}${stageLabel ? ` — ${stageLabel}` : ''}`,
+      ...this.stagingEvent(r),
       sourceEntity: 'tumor_staging',
       sourceId: r.id,
-      metadata: {
-        stagingSystem: r.staging_system,
-        stagingType: r.staging_type,
-        stageGroup: r.stage_group,
-        tCategory: r.t_category,
-        nCategory: r.n_category,
-        mCategory: r.m_category,
-      },
       severity: 'info',
     });
     return r;
@@ -1374,48 +1446,50 @@ export class OncologyService {
 
   async updateStaging(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-
-    const existing = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id FROM plugin_oncology.tumor_staging WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT ts.*, cd.cancer_type FROM plugin_oncology.tumor_staging ts
+       JOIN plugin_oncology.cancer_diagnoses cd ON cd.id = ts.cancer_diagnosis_id
+       WHERE ts.id = $1::uuid AND ts.tenant_id = $2::uuid`,
       id, tenantId,
     );
-    if (!existing.length) throw new NotFoundException(`Staging record '${id}' not found`);
+    if (!rows.length) throw new NotFoundException(`Staging record '${id}' not found`);
+    const existing = rows[0];
 
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.tumor_staging SET
-        staging_system   = COALESCE($3, staging_system),
-        staging_edition  = COALESCE($4, staging_edition),
-        staging_type     = COALESCE($5, staging_type),
-        stage_group      = COALESCE($6, stage_group),
-        t_category       = COALESCE($7, t_category),
-        n_category       = COALESCE($8, n_category),
-        m_category       = COALESCE($9, m_category),
-        body_site        = COALESCE($10, body_site),
-        grade            = COALESCE($11, grade),
-        histology        = COALESCE($12, histology),
-        staging_date     = COALESCE($13::date, staging_date),
-        status           = COALESCE($14, status),
-        notes            = COALESCE($15, notes),
-        updated_at       = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid
-      RETURNING *`,
-      id,
-      tenantId,
-      data.stagingSystem ?? null,
-      data.stagingEdition ?? null,
-      data.stagingType ?? null,
-      data.stageGroup ?? null,
-      data.tCategory ?? null,
-      data.nCategory ?? null,
-      data.mCategory ?? null,
-      data.bodySite ?? null,
-      data.grade ?? null,
-      data.histology ?? null,
-      data.stagingDate ?? null,
-      data.status ?? null,
-      data.notes ?? null,
-    );
-    return results[0];
+    // Checked only when the staging itself changes, so an older record can still
+    // be marked superseded or entered in error without re-staging it.
+    const current: Record<string, unknown> = {
+      stagingSystem: existing.staging_system, stagingEdition: existing.staging_edition, stageGroup: existing.stage_group,
+      tCategory: existing.t_category, nCategory: existing.n_category, mCategory: existing.m_category,
+    };
+    const blank = (v: unknown) => String(v ?? '').trim();
+    const changed = Object.keys(current).some((k) => data[k] !== undefined && blank(data[k]) !== blank(current[k]));
+    const staged = Object.fromEntries([...Object.keys(current), 'stageOverrideReason'].map((k) => [k, undefined]));
+    const coded = changed
+      ? this.codedStaging(
+        Object.fromEntries(Object.keys(current).map((k) => [k, data[k] !== undefined ? data[k] : current[k]])),
+        existing.cancer_type,
+        data.stageOverrideReason !== undefined ? data.stageOverrideReason : existing.stage_override_reason,
+      )
+      : staged;
+
+    const r = (await this.updateRow('tumor_staging', id, { ...data, ...coded }, {
+      stagingSystem: { column: 'staging_system', required: 'Staging system' },
+      stagingEdition: { column: 'staging_edition' },
+      stagingType: { column: 'staging_type', required: 'Staging type' },
+      stageGroup: { column: 'stage_group' },
+      tCategory: { column: 't_category' },
+      nCategory: { column: 'n_category' },
+      mCategory: { column: 'm_category' },
+      stageOverrideReason: { column: 'stage_override_reason' },
+      bodySite: { column: 'body_site' },
+      grade: { column: 'grade' },
+      histology: { column: 'histology' },
+      stagingDate: { column: 'staging_date', cast: 'date', required: 'Staging date' },
+      status: { column: 'status', required: 'Status' },
+      notes: { column: 'notes' },
+    }))!;
+    await this.amendTimelineEvent({ sourceId: r.id, eventType: 'staging', eventDate: r.staging_date, ...this.stagingEvent(r) });
+    return r;
   }
 
   // ============================================
@@ -1516,11 +1590,29 @@ export class OncologyService {
     return { ...clean, patientDisplay: pd };
   }
 
-  async createCarePlan(data: Record<string, unknown>) {
+  /** Overall dates follow the modalities; typed dates are used only when no modality has any. */
+  private carePlanDates(modalities: unknown, startDate: unknown, endDate: unknown): { startDate: string | null; endDate: string | null } {
+    const rows = (Array.isArray(modalities) ? modalities : []).filter((m) => m?.modality && m.status !== 'cancelled');
+    for (const m of rows) {
+      if (m.startDate && m.endDate && isoDay(m.endDate) < isoDay(m.startDate)) {
+        throw new BadRequestException(`${m.modality}: end date is before the start date`);
+      }
+    }
+    const starts = rows.map((m) => isoDay(m.startDate)).filter(Boolean).sort();
+    const ends = rows.flatMap((m) => [isoDay(m.startDate), isoDay(m.endDate)]).filter(Boolean).sort();
+    const start = starts[0] ?? (isoDay(startDate) || null);
+    const end = (rows.some((m) => m.endDate) ? ends.at(-1) : undefined) ?? (isoDay(endDate) || null);
+    if (start && end && end < start) throw new BadRequestException('The care plan ends before it starts');
+    return { startDate: start, endDate: end };
+  }
+
+  async createCarePlan(data: Record<string, unknown>, revision?: { parentPlanId: string; version: number }) {
     const tenantId = this.getTenantId();
 
-    if (!data.cancerDiagnosisId) {
-      throw new BadRequestException('cancerDiagnosisId is required');
+    if (!data.cancerDiagnosisId) throw new BadRequestException('cancerDiagnosisId is required');
+    if (!data.treatmentIntent) throw new BadRequestException('treatmentIntent is required');
+    if (data.status && data.status !== 'draft') {
+      throw new BadRequestException('A new care plan is a draft; it becomes active when it is approved');
     }
 
     const diagExists = await this.prisma.$queryRawUnsafe<any[]>(
@@ -1530,10 +1622,7 @@ export class OncologyService {
     if (!diagExists.length) {
       throw new NotFoundException(`Cancer diagnosis '${data.cancerDiagnosisId}' not found`);
     }
-
-    // patient_id is always derived from the linked diagnosis — never sent by the client
-    const patientId = data.patientId ?? diagExists[0].patient_id;
-
+    const dates = this.carePlanDates(data.plannedModalities, data.startDate, data.endDate);
     const planNumber = await this.generatePlanNumber(tenantId);
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
@@ -1551,16 +1640,16 @@ export class OncologyService {
         $8, $9,
         $10::jsonb, $11, $12,
         $13::jsonb, $14::jsonb,
-        $15, $16::date, $17::date,
-        $18::uuid, $19, NOW(), NOW()
+        'draft', $15::date, $16::date,
+        $17::uuid, $18, NOW(), NOW()
       ) RETURNING *`,
       tenantId,
-      patientId,
+      diagExists[0].patient_id, // always the diagnosis's patient, never client-supplied
       data.cancerDiagnosisId,
       data.tumorBoardCaseId ?? null,
       planNumber,
-      data.version ?? 1,
-      data.parentPlanId ?? null,
+      revision?.version ?? 1,
+      revision?.parentPlanId ?? null,
       data.treatmentIntent,
       data.oncologySubspecialty ?? null,
       JSON.stringify(data.plannedModalities ?? []),
@@ -1568,10 +1657,9 @@ export class OncologyService {
       data.cycleDurationDays ?? null,
       JSON.stringify(data.milestones ?? []),
       JSON.stringify(data.followUpSchedule ?? []),
-      data.status ?? 'draft',
-      data.startDate ?? null,
-      data.endDate ?? null,
-      (data.createdBy as string) || this.getCurrentUserId(),
+      dates.startDate,
+      dates.endDate,
+      this.getCurrentUserId(),
       data.notes ?? null,
     );
     const r = results[0];
@@ -1594,60 +1682,78 @@ export class OncologyService {
   }
 
   async updateCarePlan(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    await this.getCarePlan(id);
+    const existing = await this.getCarePlan(id);
+    const from = existing.status as string;
+    const to = (data.status as string) || from;
+    const extra: { set?: string[]; params?: unknown[]; where?: string } = {};
+    if (to !== from) {
+      const reason = this.rule(() => checkCarePlanTransition(from, to, data.statusReason, existing.approved_by));
+      extra.params = [to, JSON.stringify([statusChange(from, to, reason, this.getCurrentUserId())]), from];
+      extra.set = ['status = $3', 'status_history = status_history || $4::jsonb'];
+      extra.where = 'status = $5';
+    } else if (['completed', 'cancelled', 'revised'].includes(from)) {
+      const other = Object.keys(data).filter((k) => data[k] !== undefined && !['notes', 'status', 'statusReason'].includes(k));
+      if (other.length) throw new BadRequestException(`A ${from} care plan can no longer be edited; only its notes can change`);
+    }
 
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.oncology_care_plans SET
-        treatment_intent = COALESCE($3, treatment_intent),
-        oncology_subspecialty = COALESCE($4, oncology_subspecialty),
-        planned_modalities = COALESCE($5::jsonb, planned_modalities),
-        planned_cycles = COALESCE($6, planned_cycles),
-        cycle_duration_days = COALESCE($7, cycle_duration_days),
-        milestones = COALESCE($8::jsonb, milestones),
-        follow_up_schedule = COALESCE($9::jsonb, follow_up_schedule),
-        status = COALESCE($10, status),
-        start_date = COALESCE($11::date, start_date),
-        end_date = COALESCE($12::date, end_date),
-        notes = COALESCE($13, notes),
-        updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid
-      RETURNING *`,
-      id,
-      tenantId,
-      data.treatmentIntent ?? null,
-      data.oncologySubspecialty ?? null,
-      data.plannedModalities ? JSON.stringify(data.plannedModalities) : null,
-      data.plannedCycles ?? null,
-      data.cycleDurationDays ?? null,
-      data.milestones ? JSON.stringify(data.milestones) : null,
-      data.followUpSchedule ? JSON.stringify(data.followUpSchedule) : null,
-      data.status ?? null,
-      data.startDate ?? null,
-      data.endDate ?? null,
-      data.notes ?? null,
-    );
-    return results[0];
+    const update: Record<string, unknown> = { ...data };
+    if (['plannedModalities', 'startDate', 'endDate'].some((k) => data[k] !== undefined)) {
+      const modalities = data.plannedModalities !== undefined ? data.plannedModalities : existing.planned_modalities;
+      if (!['draft', 'cancelled'].includes(to) && !(Array.isArray(modalities) && modalities.some((m) => m?.modality))) {
+        throw new BadRequestException('An approved care plan needs at least one treatment modality');
+      }
+      Object.assign(update, this.carePlanDates(
+        modalities,
+        data.startDate !== undefined ? data.startDate : existing.start_date,
+        data.endDate !== undefined ? data.endDate : existing.end_date,
+      ));
+    }
+    const r = await this.updateRow('oncology_care_plans', id, update, {
+      treatmentIntent: { column: 'treatment_intent', required: 'Treatment intent' },
+      oncologySubspecialty: { column: 'oncology_subspecialty' },
+      plannedModalities: { column: 'planned_modalities', cast: 'jsonb', required: 'Modalities' },
+      plannedCycles: { column: 'planned_cycles' },
+      cycleDurationDays: { column: 'cycle_duration_days' },
+      milestones: { column: 'milestones', cast: 'jsonb', required: 'Milestones' },
+      followUpSchedule: { column: 'follow_up_schedule', cast: 'jsonb', required: 'Follow-up schedule' },
+      startDate: { column: 'start_date', cast: 'date' },
+      endDate: { column: 'end_date', cast: 'date' },
+      notes: { column: 'notes' },
+    }, extra);
+    if (!r) throw new BadRequestException('Care plan status changed; reload and try again');
+    await this.amendTimelineEvent({
+      sourceId: r.id, eventType: 'care_plan_created', title: `Care Plan Created: ${r.treatment_intent}`,
+      metadata: { planNumber: r.plan_number, treatmentIntent: r.treatment_intent, subspecialty: r.oncology_subspecialty },
+    });
+    return r;
   }
 
+  /** draft → active. Needs the approve permission and at least one modality; records the approver. */
   async approveCarePlan(id: string) {
     const tenantId = this.getTenantId();
     // The approver is always the signed-in user; it is never taken from the request body.
     const approvedBy = this.getCurrentUserId();
     if (!approvedBy) throw new BadRequestException('A signed-in user is required to approve a care plan');
+    const existing = await this.getCarePlan(id);
+    if (existing.status !== 'draft') throw new BadRequestException(`Only a draft care plan can be approved (this one is ${existing.status})`);
+    if (!Array.isArray(existing.planned_modalities) || !existing.planned_modalities.some((m: any) => m?.modality)) {
+      throw new BadRequestException('Add at least one treatment modality before approving the care plan');
+    }
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.oncology_care_plans SET
         status = 'active',
         approved_by = $3::uuid,
         approved_at = NOW(),
+        status_history = status_history || $4::jsonb,
         updated_at = NOW()
       WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'draft'
       RETURNING *`,
       id,
       tenantId,
       approvedBy,
+      JSON.stringify([statusChange('draft', 'active', 'Approved', approvedBy)]),
     );
-    if (!results.length) throw new NotFoundException(`Care plan '${id}' not found or not in draft status`);
+    if (!results.length) throw new BadRequestException('Care plan status changed; reload and try again');
     const r = results[0];
     await this.logTimelineEvent({
       patientId: r.patient_id,
@@ -1666,21 +1772,22 @@ export class OncologyService {
   async reviseCarePlan(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
     const existing = await this.getCarePlan(id);
-
-    await this.prisma.$queryRawUnsafe(
-      `UPDATE plugin_oncology.oncology_care_plans SET status = 'revised', updated_at = NOW() WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      id, tenantId,
-    );
-
-    return this.createCarePlan({
+    if (!['draft', 'active', 'on_hold'].includes(existing.status)) {
+      throw new BadRequestException(`A ${existing.status} care plan cannot be revised`);
+    }
+    // Create first: if the new version is rejected the current one stays as it was
+    const created = await this.createCarePlan({
       ...data,
-      patientId: existing.patient_id,
+      status: undefined,
       cancerDiagnosisId: existing.cancer_diagnosis_id,
       tumorBoardCaseId: data.tumorBoardCaseId ?? existing.tumor_board_case_id,
-      parentPlanId: id,
-      version: (existing.version ?? 1) + 1,
-      createdBy: data.createdBy,
-    });
+    }, { parentPlanId: id, version: (existing.version ?? 1) + 1 });
+    await this.prisma.$queryRawUnsafe(
+      `UPDATE plugin_oncology.oncology_care_plans SET status = 'revised', status_history = status_history || $3::jsonb, updated_at = NOW()
+       WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+      id, tenantId, JSON.stringify([statusChange(existing.status, 'revised', `Replaced by ${created.plan_number}`, this.getCurrentUserId())]),
+    );
+    return created;
   }
 
   private async generatePlanNumber(tenantId: string): Promise<string> {
@@ -1788,8 +1895,14 @@ export class OncologyService {
   async createTumorBoardCase(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
 
-    if (!data.cancerDiagnosisId) {
-      throw new BadRequestException('cancerDiagnosisId is required');
+    if (!data.cancerDiagnosisId) throw new BadRequestException('cancerDiagnosisId is required');
+    if (!data.meetingDate) throw new BadRequestException('meetingDate is required');
+    const status = (data.status as string) || 'scheduled';
+    if (!(TUMOR_BOARD_STATUSES as readonly string[]).includes(status)) throw new BadRequestException(`status must be one of ${TUMOR_BOARD_STATUSES.join(', ')}`);
+    if (status === 'completed') {
+      this.rule(() => assertDecisionComplete({
+        treatment_intent: data.treatmentIntent, outcome: data.reviewOutcome, recommendation: data.mdtRecommendation,
+      }));
     }
 
     const diagExists = await this.prisma.$queryRawUnsafe<any[]>(
@@ -1799,9 +1912,6 @@ export class OncologyService {
     if (!diagExists.length) {
       throw new NotFoundException(`Cancer diagnosis '${data.cancerDiagnosisId}' not found`);
     }
-
-    // patient_id is always derived from the linked diagnosis
-    const patientId = data.patientId ?? diagExists[0].patient_id;
     const presentedBy = data.presentedBy ?? this.getCurrentUserId();
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
@@ -1821,7 +1931,7 @@ export class OncologyService {
         $18::jsonb, $19, NOW(), NOW()
       ) RETURNING *`,
       tenantId,
-      patientId,
+      diagExists[0].patient_id, // always the diagnosis's patient, never client-supplied
       data.cancerDiagnosisId,
       data.stagingId ?? null,
       data.meetingDate,
@@ -1838,7 +1948,7 @@ export class OncologyService {
       data.decision ?? null,
       data.reviewOutcome ?? null,
       JSON.stringify(data.followUpActions ?? []),
-      data.status ?? 'scheduled',
+      status,
     );
     const r = results[0];
     await this.logTimelineEvent({
@@ -1846,70 +1956,105 @@ export class OncologyService {
       cancerDiagnosisId: r.cancer_diagnosis_id,
       eventType: 'tumor_board',
       eventDate: r.meeting_date ?? r.created_at,
-      title: 'MDT Case Presented',
+      ...this.tumorBoardEvent(r),
       sourceEntity: 'tumor_board_case',
       sourceId: r.id,
-      metadata: { treatmentIntent: r.treatment_intent, status: r.status },
       severity: 'info',
     });
+    if (status === 'completed') await this.recordMdtDecision(r);
     return r;
   }
 
+  /** The case is only "presented" once the board has met. */
+  private tumorBoardEvent(r: Record<string, any>) {
+    const title = { scheduled: 'MDT Scheduled', in_review: 'MDT In Review', deferred: 'MDT Deferred' }[r.status as string] ?? 'MDT Case Presented';
+    return { title, metadata: { treatmentIntent: r.treatment_intent, status: r.status } };
+  }
+
+  /** One decision event per case; completing it again after a reopen amends that event. */
+  private async recordMdtDecision(r: Record<string, any>): Promise<void> {
+    const title = `MDT Decision: ${r.treatment_intent}`;
+    const metadata = { treatmentIntent: r.treatment_intent, mdtRecommendation: r.mdt_recommendation, reviewOutcome: r.review_outcome };
+    const eventDate = r.meeting_date ?? r.updated_at;
+    const logged = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT 1 FROM plugin_oncology.cancer_timeline_events
+       WHERE tenant_id = $1::uuid AND source_id = $2::uuid AND event_type = 'tumor_board_decision' LIMIT 1`,
+      r.tenant_id, r.id,
+    );
+    if (logged.length) {
+      await this.amendTimelineEvent({ sourceId: r.id, eventType: 'tumor_board_decision', title, eventDate, metadata });
+      return;
+    }
+    await this.logTimelineEvent({
+      patientId: r.patient_id,
+      cancerDiagnosisId: r.cancer_diagnosis_id,
+      eventType: 'tumor_board_decision',
+      eventDate,
+      title,
+      sourceEntity: 'tumor_board_case',
+      sourceId: r.id,
+      metadata,
+      severity: 'milestone',
+    });
+  }
+
+  /** A completed case is locked; `reopenTumorBoardCase` is the only way to change it. */
   async updateTumorBoardCase(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-
-    const existing = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id FROM plugin_oncology.tumor_board_cases WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT * FROM plugin_oncology.tumor_board_cases WHERE id = $1::uuid AND tenant_id = $2::uuid`,
       id, tenantId,
     );
-    if (!existing.length) throw new NotFoundException(`Tumor board case '${id}' not found`);
-
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.tumor_board_cases SET
-        meeting_date        = COALESCE($3::date, meeting_date),
-        presented_by        = COALESCE($4, presented_by),
-        attendees           = COALESCE($5::jsonb, attendees),
-        clinical_summary    = COALESCE($6, clinical_summary),
-        imaging_findings    = COALESCE($7, imaging_findings),
-        pathology_report    = COALESCE($8, pathology_report),
-        molecular_profile   = COALESCE($9, molecular_profile),
-        mdt_recommendation  = COALESCE($10, mdt_recommendation),
-        treatment_intent    = COALESCE($11, treatment_intent),
-        recommended_pathway = COALESCE($12::jsonb, recommended_pathway),
-        review_outcome      = COALESCE($13, review_outcome),
-        status              = COALESCE($14, status),
-        updated_at          = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid
-      RETURNING *`,
-      id,
-      tenantId,
-      data.meetingDate ?? null,
-      data.presentedBy ?? null,
-      data.attendees != null ? JSON.stringify(data.attendees) : null,
-      data.clinicalSummary ?? null,
-      data.imagingFindings ?? null,
-      data.pathologyReport ?? null,
-      data.molecularProfile ?? null,
-      data.mdtRecommendation ?? null,
-      data.treatmentIntent ?? null,
-      data.recommendedPathway != null ? JSON.stringify(data.recommendedPathway) : null,
-      data.reviewOutcome ?? null,
-      data.status ?? null,
-    );
-    const r = results[0];
-    if (r.status === 'completed' && r.treatment_intent) {
-      await this.logTimelineEvent({
-        patientId: r.patient_id,
-        cancerDiagnosisId: r.cancer_diagnosis_id,
-        eventType: 'tumor_board_decision',
-        eventDate: r.meeting_date ?? r.updated_at,
-        title: `MDT Decision: ${r.treatment_intent}`,
-        sourceEntity: 'tumor_board_case',
-        sourceId: r.id,
-        metadata: { treatmentIntent: r.treatment_intent, mdtRecommendation: r.mdt_recommendation },
-        severity: 'milestone',
-      });
+    if (!rows.length) throw new NotFoundException(`Tumor board case '${id}' not found`);
+    const existing = rows[0];
+    if (existing.status === 'completed') {
+      throw new BadRequestException('This case is completed and locked. Reopen it with a reason to make changes');
     }
+    const from = existing.status as string;
+    const to = (data.status as string) || from;
+    if (!(TUMOR_BOARD_STATUSES as readonly string[]).includes(to)) throw new BadRequestException(`status must be one of ${TUMOR_BOARD_STATUSES.join(', ')}`);
+    const merged = (key: string, column: string) => (data[key] !== undefined ? data[key] : existing[column]);
+    if (to === 'completed') {
+      this.rule(() => assertDecisionComplete({
+        treatment_intent: merged('treatmentIntent', 'treatment_intent'),
+        outcome: merged('reviewOutcome', 'review_outcome'),
+        recommendation: merged('mdtRecommendation', 'mdt_recommendation'),
+      }));
+    }
+
+    const r = await this.updateRow('tumor_board_cases', id, data, {
+      meetingDate: { column: 'meeting_date', cast: 'date', required: 'Meeting date' },
+      presentedBy: { column: 'presented_by', cast: 'uuid', required: 'Presenter' },
+      attendees: { column: 'attendees', cast: 'jsonb', required: 'Attendees' },
+      clinicalSummary: { column: 'clinical_summary' },
+      imagingFindings: { column: 'imaging_findings' },
+      pathologyReport: { column: 'pathology_report' },
+      molecularProfile: { column: 'molecular_profile' },
+      mdtRecommendation: { column: 'mdt_recommendation' },
+      treatmentIntent: { column: 'treatment_intent' },
+      recommendedPathway: { column: 'recommended_pathway', cast: 'jsonb', required: 'Recommended pathway' },
+      reviewOutcome: { column: 'review_outcome' },
+    }, to === from ? { where: `status <> 'completed'` } : {
+      params: [to, JSON.stringify([statusChange(from, to, null, this.getCurrentUserId())]), from],
+      set: ['status = $3', 'status_history = status_history || $4::jsonb'],
+      where: 'status = $5',
+    });
+    if (!r) throw new BadRequestException('Case status changed; reload and try again');
+    await this.amendTimelineEvent({ sourceId: r.id, eventType: 'tumor_board', eventDate: r.meeting_date, ...this.tumorBoardEvent(r) });
+    if (to === 'completed') await this.recordMdtDecision(r);
+    return r;
+  }
+
+  /** completed → in_review, with the reason kept in the status history. */
+  async reopenTumorBoardCase(id: string, reason: unknown) {
+    const why = this.rule(() => requireReason(reason, 'reopen a completed case'));
+    const r = await this.updateRow('tumor_board_cases', id, {}, {}, {
+      params: [JSON.stringify([statusChange('completed', 'in_review', why, this.getCurrentUserId())])],
+      set: [`status = 'in_review'`, 'status_history = status_history || $3::jsonb'],
+      where: `status = 'completed'`,
+    });
+    if (!r) throw new BadRequestException('Case not found or not completed');
+    await this.amendTimelineEvent({ sourceId: r.id, eventType: 'tumor_board', ...this.tumorBoardEvent(r) });
     return r;
   }
 
@@ -2006,53 +2151,27 @@ export class OncologyService {
   }
 
   async updateProtocol(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    const existing = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id FROM plugin_oncology.chemo_protocols WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      id, tenantId,
-    );
-    if (!existing.length) throw new NotFoundException(`Protocol '${id}' not found`);
-
-    const phases = data.phases !== undefined ? parsePhases(data.phases) : null;
-    if (phases) Object.assign(data, deriveLegacyColumns(phases));
-
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.chemo_protocols SET
-        name                = COALESCE($3, name),
-        description         = COALESCE($4, description),
-        cancer_type         = COALESCE($5, cancer_type),
-        intent              = COALESCE($6, intent),
-        regimen             = COALESCE($7::jsonb, regimen),
-        total_cycles        = COALESCE($8, total_cycles),
-        cycle_duration_days = COALESCE($9, cycle_duration_days),
-        premedications      = COALESCE($10::jsonb, premedications),
-        "supportiveCare"    = COALESCE($11::jsonb, "supportiveCare"),
-        emetogenic_risk     = COALESCE($12, emetogenic_risk),
-        dose_formula        = COALESCE($13, dose_formula),
-        lab_prerequisites   = COALESCE($14::jsonb, lab_prerequisites),
-        hydration           = COALESCE($15::jsonb, hydration),
-        phases              = COALESCE($16::jsonb, phases),
-        updated_at          = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid
-      RETURNING *`,
-      id,
-      tenantId,
-      data.name ?? null,
-      data.description ?? null,
-      data.cancerType ?? null,
-      data.intent ?? null,
-      data.regimen ? JSON.stringify(data.regimen) : null,
-      data.totalCycles ?? null,
-      data.cycleDurationDays ?? null,
-      data.premedications ? JSON.stringify(data.premedications) : null,
-      data.supportiveCare ? JSON.stringify(data.supportiveCare) : null,
-      data.emetogenicRisk ?? null,
-      data.doseFormula ?? null,
-      data.labPrerequisites ? JSON.stringify(data.labPrerequisites) : null,
-      data.hydration ? JSON.stringify(data.hydration) : null,
-      phases ? JSON.stringify(phases) : null,
-    );
-    return normalizeProtocolRow(results[0]);
+    const phases = data.phases !== undefined ? parsePhases(data.phases) : undefined;
+    // Regimen columns are derived from phases and are not set directly once phases are sent
+    const update = { ...data, ...(phases ? { phases, ...deriveLegacyColumns(phases) } : {}) };
+    const r = await this.updateRow('chemo_protocols', id, update, {
+      name: { column: 'name', required: 'Name' },
+      description: { column: 'description' },
+      cancerType: { column: 'cancer_type', required: 'Cancer type' },
+      intent: { column: 'intent', required: 'Intent' },
+      regimen: { column: 'regimen', cast: 'jsonb', required: 'Regimen' },
+      totalCycles: { column: 'total_cycles', required: 'Cycles' },
+      cycleDurationDays: { column: 'cycle_duration_days', required: 'Cycle length' },
+      premedications: { column: 'premedications', cast: 'jsonb', required: 'Premedications' },
+      supportiveCare: { column: '"supportiveCare"', cast: 'jsonb', required: 'Supportive care' },
+      emetogenicRisk: { column: 'emetogenic_risk' },
+      doseFormula: { column: 'dose_formula', required: 'Dose formula' },
+      labPrerequisites: { column: 'lab_prerequisites', cast: 'jsonb', required: 'Lab prerequisites' },
+      hydration: { column: 'hydration', cast: 'jsonb', required: 'Hydration' },
+      phases: { column: 'phases', cast: 'jsonb', required: 'Phases' },
+    });
+    if (!r) throw new NotFoundException(`Protocol '${id}' not found`);
+    return normalizeProtocolRow(r);
   }
 
   async deactivateProtocol(id: string) {
@@ -2153,18 +2272,146 @@ export class OncologyService {
     );
     if (!results.length) throw new NotFoundException(`Chemo order '${id}' not found`);
     const r = results[0];
-    // Phased protocols: show only what this order's cycle gives, with its
-    // cycle-specific doses/days. Legacy protocols keep the flat regimen.
-    if (Array.isArray(r.protocol_phases) && r.protocol_phases.length) {
-      r.protocol_regimen = regimenForCycle(r.protocol_phases, r.cycle_number) ?? r.protocol_regimen;
-    }
+    Object.assign(r, await this.resolveOrderItems(r));
+    // Kept for existing readers: the drugs of this cycle and day only
+    r.protocol_regimen = (r.items as TreatmentItem[]).filter((i) => i.kind === 'chemo').map((i) => ({
+      drug: i.drug, dose: i.levelDose ?? i.protocolDose, unit: i.protocolUnit, route: i.route, day: r.day_number,
+      doseFormula: i.doseFormula, infusionDurationMin: i.infusionDurationMin, diluent: i.diluent,
+    }));
     const pd = this.buildPatientDisplay(r);
     const clean = { ...r };
     for (const k of Object.keys(clean).filter((k) => k.startsWith('patient_'))) delete clean[k];
     return { ...clean, patientDisplay: pd };
   }
 
-  async createChemoOrder(data: Record<string, unknown>) {
+  /** The columns needed to dose an order, with its schedule's protocol snapshot when it came from one. */
+  private async getOrderForDosing(id: string, tenantId: string): Promise<Record<string, any>> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT co.*, tp.protocol_snapshot, tc.dose_level
+       FROM plugin_oncology.chemo_orders co
+       LEFT JOIN plugin_oncology.treatment_plans tp ON tp.id = co.treatment_plan_id
+       LEFT JOIN plugin_oncology.treatment_cycles tc ON tc.treatment_plan_id = co.treatment_plan_id AND tc.cycle_number = co.cycle_number
+       WHERE co.id = $1::uuid AND co.tenant_id = $2::uuid`,
+      id, tenantId,
+    );
+    if (!rows.length) throw new NotFoundException(`Chemo order '${id}' not found`);
+    return rows[0];
+  }
+
+  private orderMeasures(row: Record<string, any>): PatientMeasures {
+    const m: PatientMeasures = {
+      heightCm: num(row.height), weightKg: num(row.weight), bsa: num(row.bsa), creatinineClearance: num(row.creatinine_clearance),
+    };
+    return { ...m, bsa: resolveBsa(m) };
+  }
+
+  /** Doses an order from its protocol (the schedule's snapshot when it came from a schedule). */
+  private doseOrder(
+    snapshot: ProtocolSnapshot, cycle: number, day: number, measures: PatientMeasures, doseLevel: number, adjustments: unknown,
+  ): { items: TreatmentItem[]; doseAdjustments: ReturnType<typeof parseDoseAdjustments> } {
+    return this.rule(() => {
+      const base = buildOrderItems(snapshot, cycle, day, measures, doseLevel);
+      const manual = parseDoseAdjustments(adjustments, base);
+      return { items: applyDoseAdjustments(base, manual), doseAdjustments: [...doseAdjustmentsFor(base), ...manual] };
+    });
+  }
+
+  /**
+   * An order's items. Orders saved before items were stored get them calculated
+   * on the fly, flagged so the screen can say so.
+   */
+  private async resolveOrderItems(row: Record<string, any>): Promise<{ items: TreatmentItem[]; items_recalculated: boolean; items_error?: string }> {
+    if (Array.isArray(row.items) && row.items.length) return { items: row.items, items_recalculated: false };
+    try {
+      const full = 'protocol_snapshot' in row ? row : await this.getOrderForDosing(row.id, row.tenant_id);
+      const snapshot = full.protocol_snapshot ?? snapshotOf(await this.getProtocol(full.protocol_id));
+      const { items } = this.doseOrder(
+        snapshot, full.cycle_number, full.day_number, this.orderMeasures(full), full.dose_level ?? 0, full.dose_adjustments,
+      );
+      return { items, items_recalculated: true };
+    } catch (err) {
+      if (!(err instanceof BadRequestException)) throw err;
+      return { items: [], items_recalculated: true, items_error: err.message };
+    }
+  }
+
+  /** Blocks submit/approve when a drug on the order has no calculated dose. */
+  private assertOrderDosed(items: TreatmentItem[], error?: string): void {
+    if (error) throw new BadRequestException(error);
+    const undosed = undosedItems(items);
+    if (undosed.length) throw new BadRequestException(`Doses are not calculated — ${undosed.join('; ')}`);
+  }
+
+  private async assertOrderPlanActive(orderId: string, tenantId: string): Promise<void> {
+    const rows = await this.prisma.$queryRawUnsafe<{ status: string }[]>(
+      `SELECT tp.status FROM plugin_oncology.chemo_orders co
+       JOIN plugin_oncology.treatment_plans tp ON tp.id = co.treatment_plan_id
+       WHERE co.id = $1::uuid AND co.tenant_id = $2::uuid`,
+      orderId, tenantId,
+    );
+    if (rows.length && rows[0]!.status !== 'active') {
+      throw new BadRequestException(`The treatment schedule is ${rows[0]!.status.replace('_', ' ')}; its orders cannot move forward`);
+    }
+  }
+
+  /** Records a chemo order step on the patient's timeline. */
+  async logOrderEvent(
+    order: Record<string, any>, eventType: string, label: string,
+    opts: { eventDate: Date | string; severity: 'milestone' | 'info' | 'warning'; metadata?: Record<string, unknown> },
+  ): Promise<void> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT COALESCE(tp.protocol_snapshot->>'name', cp.name) AS name, COALESCE(tp.protocol_snapshot->>'code', cp.code) AS code,
+              COALESCE((SELECT COUNT(*)::int FROM plugin_oncology.treatment_cycles c WHERE c.treatment_plan_id = tp.id HAVING COUNT(*) > 0), cp.total_cycles) AS total_cycles
+       FROM plugin_oncology.chemo_protocols cp
+       LEFT JOIN plugin_oncology.treatment_plans tp ON tp.id = $2::uuid
+       WHERE cp.id = $1::uuid`,
+      order.protocol_id, order.treatment_plan_id ?? null,
+    );
+    const p = rows[0] ?? {};
+    await this.logTimelineEvent({
+      patientId: order.patient_id,
+      cancerDiagnosisId: order.cancer_diagnosis_id ?? null,
+      eventType,
+      eventDate: opts.eventDate,
+      title: `${label}: ${p.code ?? p.name ?? 'Protocol'} C${order.cycle_number}D${order.day_number}`,
+      sourceEntity: 'chemo_order',
+      sourceId: order.id,
+      metadata: {
+        protocol: p.name ?? p.code ?? null, protocolId: order.protocol_id, protocolTotalCycles: p.total_cycles ?? null,
+        treatmentPlanId: order.treatment_plan_id ?? null,
+        cycleNumber: order.cycle_number, dayNumber: order.day_number, ...opts.metadata,
+      },
+      severity: opts.severity,
+    });
+  }
+
+  private parseOrderTiming(data: Record<string, unknown>) {
+    if (!data.protocolId) throw new BadRequestException('protocolId is required');
+    const cycleNumber = Number(data.cycleNumber);
+    const dayNumber = Number(data.dayNumber);
+    if (!Number.isInteger(cycleNumber) || cycleNumber < 1) throw new BadRequestException('cycleNumber must be a positive integer');
+    if (!Number.isInteger(dayNumber) || dayNumber < 1) throw new BadRequestException('dayNumber must be a positive integer');
+    return { cycleNumber, dayNumber };
+  }
+
+  /** What an order would contain — the New Order screen shows this instead of calculating doses itself. */
+  async previewChemoOrder(data: Record<string, unknown>) {
+    const { cycleNumber, dayNumber } = this.parseOrderTiming(data);
+    const measures = this.orderMeasures({ ...data, creatinine_clearance: data.creatinineClearance });
+    const protocol = await this.getProtocol(data.protocolId as string);
+    const { items } = this.doseOrder(snapshotOf(protocol), cycleNumber, dayNumber, measures, 0, data.doseAdjustments);
+    return { items, bsa: measures.bsa, problems: undosedItems(items) };
+  }
+
+  /**
+   * `schedule` is set only by the treatment schedule (never from a request body):
+   * doses then come from the schedule's protocol snapshot, which stays valid even
+   * if the protocol has since been retired.
+   */
+  async createChemoOrder(
+    data: Record<string, unknown>,
+    schedule?: { treatmentPlanId: string; snapshot: ProtocolSnapshot; doseLevel: number },
+  ) {
     const tenantId = this.getTenantId();
 
     // Derive patientId from cancerDiagnosis if not provided
@@ -2184,36 +2431,35 @@ export class OncologyService {
     if (!orderingProvider) throw new BadRequestException('A signed-in user is required to create a chemo order');
     const initialStatus = this.rule(() => resolveInitialStatus(data.status));
 
-    if (!data.protocolId) throw new BadRequestException('protocolId is required');
-    const cycleNumber = Number(data.cycleNumber);
-    const dayNumber = Number(data.dayNumber);
-    if (!Number.isInteger(cycleNumber) || cycleNumber < 1) throw new BadRequestException('cycleNumber must be a positive integer');
-    if (!Number.isInteger(dayNumber) || dayNumber < 1) throw new BadRequestException('dayNumber must be a positive integer');
+    const { cycleNumber, dayNumber } = this.parseOrderTiming(data);
     if (!data.scheduledDate) throw new BadRequestException('scheduledDate is required');
-    const protocol = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT is_active FROM plugin_oncology.chemo_protocols WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      data.protocolId, tenantId,
-    );
-    if (!protocol.length) throw new BadRequestException(`Chemo protocol '${String(data.protocolId)}' not found`);
-    if (!protocol[0].is_active) throw new BadRequestException('Chemo protocol is inactive; choose an active protocol');
+    let snapshot = schedule?.snapshot;
+    if (!snapshot) {
+      const protocol = await this.getProtocol(data.protocolId as string);
+      if (!protocol.is_active) throw new BadRequestException('Chemo protocol is inactive; choose an active protocol');
+      snapshot = snapshotOf(protocol);
+    }
+    const measures = this.orderMeasures({ ...data, creatinine_clearance: data.creatinineClearance });
+    const { items, doseAdjustments } = this.doseOrder(snapshot, cycleNumber, dayNumber, measures, schedule?.doseLevel ?? 0, data.doseAdjustments);
+    if (initialStatus !== 'draft') this.assertOrderDosed(items);
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `INSERT INTO plugin_oncology.chemo_orders (
         id, tenant_id, patient_id, encounter_id, protocol_id, ordering_provider,
-        cancer_diagnosis_id, oncology_care_plan_id,
+        cancer_diagnosis_id, oncology_care_plan_id, treatment_plan_id,
         cycle_number, day_number, scheduled_date,
         bsa, weight, height, creatinine_clearance,
         hepatic_adjustment_grade, renal_adjustment_grade,
-        dose_adjustments, pre_chemo_checklist,
+        dose_adjustments, pre_chemo_checklist, items,
         status, notes, created_at, updated_at
       ) VALUES (
         gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid,
-        $6::uuid, $7::uuid,
-        $8, $9, $10::date,
-        $11, $12, $13, $14,
-        $15, $16,
-        $17::jsonb, $18::jsonb,
-        $19, $20, NOW(), NOW()
+        $6::uuid, $7::uuid, $8::uuid,
+        $9, $10, $11::date,
+        $12::numeric, $13::numeric, $14::numeric, $15::numeric,
+        $16, $17,
+        $18::jsonb, $19::jsonb, $20::jsonb,
+        $21, $22, NOW(), NOW()
       ) RETURNING *`,
       tenantId,
       patientId,
@@ -2222,85 +2468,124 @@ export class OncologyService {
       orderingProvider,
       data.cancerDiagnosisId ?? null,
       data.oncologyCarePlanId ?? null,
+      schedule?.treatmentPlanId ?? null,
       cycleNumber,
       dayNumber,
       data.scheduledDate,
-      data.bsa ?? null,
-      data.weight ?? null,
-      data.height ?? null,
-      data.creatinineClearance ?? null,
+      measures.bsa ?? null,
+      measures.weightKg ?? null,
+      measures.heightCm ?? null,
+      measures.creatinineClearance ?? null,
       data.hepaticAdjustmentGrade ?? null,
       data.renalAdjustmentGrade ?? null,
-      JSON.stringify(data.doseAdjustments ?? []),
+      JSON.stringify(doseAdjustments),
       JSON.stringify(data.preChemoChecklist ?? {}),
+      JSON.stringify(items),
       initialStatus,
       data.notes ?? null,
     );
     const r = results[0];
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_ordered',
-      eventDate: r.scheduled_date ?? r.created_at,
-      title: `Chemo Ordered: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, scheduledDate: r.scheduled_date, protocolTotalCycles },
-      severity: 'info',
+    await this.logOrderEvent(r, 'chemo_ordered', 'Chemo Ordered', {
+      eventDate: r.scheduled_date ?? r.created_at, severity: 'info', metadata: { scheduledDate: r.scheduled_date },
     });
     return r;
   }
 
+  /**
+   * Draft and pending orders only. Changing measurements, cycle, day or dose
+   * adjustments recalculates the doses, and the dose and BSA checks must be redone.
+   */
   async updateChemoOrder(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-    const existing = await this.getOrderSnapshot(id, tenantId);
-    this.rule(() => assertCanEdit(existing));
+    const existing = await this.getOrderForDosing(id, tenantId);
+    this.rule(() => assertCanEdit(existing as ChemoOrderSnapshot));
 
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.chemo_orders SET
-        scheduled_date          = COALESCE($3::date, scheduled_date),
-        cycle_number            = COALESCE($4, cycle_number),
-        day_number              = COALESCE($5, day_number),
-        bsa                     = COALESCE($6, bsa),
-        weight                  = COALESCE($7, weight),
-        height                  = COALESCE($8, height),
-        creatinine_clearance    = COALESCE($9, creatinine_clearance),
-        hepatic_adjustment_grade = COALESCE($10, hepatic_adjustment_grade),
-        renal_adjustment_grade  = COALESCE($11, renal_adjustment_grade),
-        dose_adjustments        = COALESCE($12::jsonb, dose_adjustments),
-        pre_chemo_checklist     = COALESCE($13::jsonb, pre_chemo_checklist),
-        notes                   = COALESCE($14, notes),
-        updated_at              = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status IN ('draft','pending')
-      RETURNING *`,
-      id, tenantId,
-      data.scheduledDate ?? null,
-      data.cycleNumber ?? null,
-      data.dayNumber ?? null,
-      data.bsa ?? null,
-      data.weight ?? null,
-      data.height ?? null,
-      data.creatinineClearance ?? null,
-      data.hepaticAdjustmentGrade ?? null,
-      data.renalAdjustmentGrade ?? null,
-      data.doseAdjustments ? JSON.stringify(data.doseAdjustments) : null,
-      data.preChemoChecklist ? JSON.stringify(data.preChemoChecklist) : null,
-      data.notes ?? null,
-    );
-    if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
-    return results[0];
+    const sent = (k: string) => data[k] !== undefined;
+    const cycle = sent('cycleNumber') ? Number(data.cycleNumber) : existing.cycle_number;
+    const day = sent('dayNumber') ? Number(data.dayNumber) : existing.day_number;
+    const timingChanged = cycle !== existing.cycle_number || day !== existing.day_number;
+    if (timingChanged) {
+      if (existing.treatment_plan_id) throw new BadRequestException('Cycle and day of a scheduled order are set by its treatment schedule');
+      this.parseOrderTiming({ protocolId: existing.protocol_id, cycleNumber: cycle, dayNumber: day });
+    }
+    if (existing.treatment_plan_id && sent('scheduledDate') && isoDay(data.scheduledDate) !== isoDay(existing.scheduled_date)) {
+      throw new BadRequestException('The date of a scheduled order is set by its treatment schedule; delay the cycle there');
+    }
+
+    const update: Record<string, unknown> = { ...data };
+    const measured = ['bsa', 'weight', 'height', 'creatinineClearance'].some(sent);
+    if (timingChanged || measured || sent('doseAdjustments')) {
+      const measures = this.orderMeasures({
+        height: sent('height') ? data.height : existing.height,
+        weight: sent('weight') ? data.weight : existing.weight,
+        // New height or weight without a BSA: work it out again
+        bsa: sent('bsa') ? data.bsa : sent('height') || sent('weight') ? null : existing.bsa,
+        creatinine_clearance: sent('creatinineClearance') ? data.creatinineClearance : existing.creatinine_clearance,
+      });
+      const snapshot = existing.protocol_snapshot ?? snapshotOf(await this.getProtocol(existing.protocol_id));
+      const dosed = this.doseOrder(
+        snapshot, cycle, day, measures, existing.dose_level ?? 0,
+        sent('doseAdjustments') ? data.doseAdjustments : existing.dose_adjustments,
+      );
+      if (existing.status !== 'draft') this.assertOrderDosed(dosed.items);
+      update.bsa = measures.bsa;
+      update.items = dosed.items;
+      update.doseAdjustments = dosed.doseAdjustments;
+      update.preChemoChecklist = {
+        ...(existing.pre_chemo_checklist ?? {}), bsaVerified: false, doseVerified: false,
+        ...((data.preChemoChecklist as Record<string, unknown>) ?? {}),
+      };
+    }
+
+    const r = await this.updateRow('chemo_orders', id, update, {
+      scheduledDate: { column: 'scheduled_date', cast: 'date', required: 'Scheduled date' },
+      cycleNumber: { column: 'cycle_number', required: 'Cycle' },
+      dayNumber: { column: 'day_number', required: 'Day' },
+      bsa: { column: 'bsa', cast: 'numeric' },
+      weight: { column: 'weight', cast: 'numeric' },
+      height: { column: 'height', cast: 'numeric' },
+      creatinineClearance: { column: 'creatinine_clearance', cast: 'numeric' },
+      hepaticAdjustmentGrade: { column: 'hepatic_adjustment_grade' },
+      renalAdjustmentGrade: { column: 'renal_adjustment_grade' },
+      doseAdjustments: { column: 'dose_adjustments', cast: 'jsonb', required: 'Dose adjustments' },
+      preChemoChecklist: { column: 'pre_chemo_checklist', cast: 'jsonb', required: 'Checklist' },
+      items: { column: 'items', cast: 'jsonb', required: 'Items' },
+      notes: { column: 'notes' },
+    }, { where: `status IN ('draft','pending')` });
+    if (!r) throw new BadRequestException('Order status changed; reload and try again');
+    return r;
+  }
+
+  /** Re-doses an unapproved (or held) order after its schedule's measurements or dose level changed. */
+  async redoseScheduledOrder(id: string, snapshot: ProtocolSnapshot, measures: PatientMeasures, doseLevel: number): Promise<void> {
+    const order = await this.getOrderForDosing(id, this.getTenantId());
+    const { items, doseAdjustments } = this.doseOrder(snapshot, order.cycle_number, order.day_number, measures, doseLevel, order.dose_adjustments);
+    await this.updateRow('chemo_orders', id, {
+      bsa: measures.bsa, weight: measures.weightKg, height: measures.heightCm, creatinineClearance: measures.creatinineClearance, items, doseAdjustments,
+      preChemoChecklist: { ...(order.pre_chemo_checklist ?? {}), bsaVerified: false, doseVerified: false },
+    }, {
+      bsa: { column: 'bsa', cast: 'numeric' },
+      weight: { column: 'weight', cast: 'numeric' },
+      height: { column: 'height', cast: 'numeric' },
+      creatinineClearance: { column: 'creatinine_clearance', cast: 'numeric' },
+      items: { column: 'items', cast: 'jsonb' },
+      doseAdjustments: { column: 'dose_adjustments', cast: 'jsonb' },
+      preChemoChecklist: { column: 'pre_chemo_checklist', cast: 'jsonb' },
+    }, { where: `status IN ('draft','pending','held')` });
   }
 
   /** draft → pending: hands a draft order over for approval. */
   async submitChemoOrder(id: string) {
     const tenantId = this.getTenantId();
-    const existing = await this.getOrderSnapshot(id, tenantId);
-    this.rule(() => assertCanSubmit(existing));
+    const existing = await this.getOrderForDosing(id, tenantId);
+    this.rule(() => assertCanSubmit(existing as ChemoOrderSnapshot));
+    await this.assertOrderPlanActive(id, tenantId);
+    const { items, items_error } = await this.resolveOrderItems(existing);
+    this.assertOrderDosed(items, items_error);
     const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.chemo_orders SET status = 'pending', updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'draft' RETURNING *`,
-      id, tenantId,
+      `UPDATE plugin_oncology.chemo_orders SET status = 'pending', items = $3::jsonb, updated_at = NOW()
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'draft' AND ${PLAN_ACTIVE_SQL} RETURNING *`,
+      id, tenantId, JSON.stringify(items),
     );
     if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     return results[0];
@@ -2308,39 +2593,37 @@ export class OncologyService {
 
   async approveChemoOrder(id: string) {
     const tenantId = this.getTenantId();
-    const existing = await this.getOrderSnapshot(id, tenantId);
-    const approver = this.rule(() => assertCanApprove(existing, this.getCurrentUserId()));
+    const existing = await this.getOrderForDosing(id, tenantId);
+    const approver = this.rule(() => assertCanApprove(existing as ChemoOrderSnapshot, this.getCurrentUserId()));
+    await this.assertOrderPlanActive(id, tenantId);
+    // The approved doses are fixed on the order from here on
+    const { items, items_error } = await this.resolveOrderItems(existing);
+    this.assertOrderDosed(items, items_error);
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.chemo_orders SET
-        status = 'approved', approved_by = $3::uuid, approved_at = NOW(), updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'pending' RETURNING *`,
-      id, tenantId, approver,
+        status = 'approved', approved_by = $3::uuid, approved_at = NOW(), items = $4::jsonb, updated_at = NOW()
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'pending'
+        AND date_trunc('milliseconds', updated_at) = $5::timestamptz AND ${PLAN_ACTIVE_SQL}
+      RETURNING *`,
+      id, tenantId, approver, JSON.stringify(items), existing.updated_at,
     );
-    if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
+    if (!results.length) throw new BadRequestException('The order was changed while you were approving it; reload and review it again');
     const r = results[0];
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_approved',
-      eventDate: r.approved_at ?? r.updated_at,
-      title: `Chemo Approved: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, protocolTotalCycles },
-      severity: 'info',
-    });
+    await this.logOrderEvent(r, 'chemo_approved', 'Chemo Approved', { eventDate: r.approved_at ?? r.updated_at, severity: 'info' });
     return r;
   }
 
   async verifyChemoOrder(id: string, secondVerifiedBy?: string, nurseVerificationChecklist?: Record<string, unknown>, drugPreparationDetails?: unknown[]) {
     const tenantId = this.getTenantId();
-    const existing = await this.getOrderSnapshot(id, tenantId);
+    const existing = await this.getOrderForDosing(id, tenantId);
     const requireDualSign = await this.settings.requireDualSign(tenantId);
     const { verifier, secondVerifier } = this.rule(() =>
-      assertCanVerify(existing, this.getCurrentUserId(), secondVerifiedBy, requireDualSign),
+      assertCanVerify(existing as ChemoOrderSnapshot, this.getCurrentUserId(), secondVerifiedBy, requireDualSign),
     );
+    await this.assertOrderPlanActive(id, tenantId);
+    const { items } = await this.resolveOrderItems(existing);
+    this.rule(() => assertPreparationComplete(orderedDrugs(items), drugPreparationDetails, new Date().toISOString().slice(0, 10)));
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.chemo_orders SET
@@ -2349,7 +2632,7 @@ export class OncologyService {
         nurse_verification_checklist = $5::jsonb,
         drug_preparation_details = $6::jsonb,
         updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'approved' RETURNING *`,
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'approved' AND ${PLAN_ACTIVE_SQL} RETURNING *`,
       id, tenantId, verifier, secondVerifier,
       JSON.stringify(nurseVerificationChecklist ?? {}),
       JSON.stringify(drugPreparationDetails ?? []),
@@ -2359,64 +2642,52 @@ export class OncologyService {
   }
 
   async updateAdministrationProgress(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    const existing = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id, status FROM plugin_oncology.chemo_orders WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      id, tenantId,
-    );
-    if (!existing.length) throw new NotFoundException(`Chemo order '${id}' not found`);
-    if (existing[0].status !== 'in_progress') throw new BadRequestException('Order must be in progress to update administration');
-
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.chemo_orders SET
-        administration_details = $3::jsonb,
-        adverse_reactions = $4::jsonb,
-        updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      JSON.stringify(data.administrationDetails ?? []),
-      JSON.stringify(data.adverseReactions ?? []),
-    );
-    return results[0];
+    const r = await this.updateRow('chemo_orders', id, data, {
+      administrationDetails: { column: 'administration_details', cast: 'jsonb', required: 'Administration record' },
+      adverseReactions: { column: 'adverse_reactions', cast: 'jsonb', required: 'Adverse reactions' },
+    }, { where: `status = 'in_progress'` });
+    if (!r) {
+      await this.getOrderSnapshot(id, this.getTenantId()); // 404 when it does not exist
+      throw new BadRequestException('Order must be in progress to update administration');
+    }
+    return r;
   }
 
   async startAdministration(id: string) {
     const tenantId = this.getTenantId();
-    const existing = await this.getOrderSnapshot(id, tenantId);
+    const existing = await this.getOrderForDosing(id, tenantId);
     const requireDualSign = await this.settings.requireDualSign(tenantId);
-    const administrator = this.rule(() => assertCanStart(existing, this.getCurrentUserId(), requireDualSign));
+    const administrator = this.rule(() => assertCanStart(existing as ChemoOrderSnapshot, this.getCurrentUserId(), requireDualSign));
+    await this.assertOrderPlanActive(id, tenantId);
+    // One row per ordered drug from the start, so the tracker is the same after a reload
+    const { items } = await this.resolveOrderItems(existing);
+    const rows = orderedDrugs(items).map((d) => ({
+      drug: d.drug, sequence: d.sequence, plannedDose: d.calculatedDose ?? null, doseUnit: d.calculatedUnit ?? null,
+    }));
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.chemo_orders SET
-        status = 'in_progress', administered_at = NOW(), administered_by = $3::uuid, updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = $4 RETURNING *`,
-      id, tenantId, administrator, existing.status,
+        status = 'in_progress', administered_at = NOW(), administered_by = $3::uuid, updated_at = NOW(),
+        administration_details = CASE WHEN jsonb_array_length(administration_details) = 0 THEN $5::jsonb ELSE administration_details END
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = $4 AND ${PLAN_ACTIVE_SQL} RETURNING *`,
+      id, tenantId, administrator, existing.status, JSON.stringify(rows),
     );
     if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     const r = results[0];
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_started',
-      eventDate: r.administered_at ?? r.updated_at,
-      title: `Chemo Started: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, bsa: r.bsa, protocolTotalCycles },
-      severity: 'milestone',
+    await this.logOrderEvent(r, 'chemo_started', 'Chemo Started', {
+      eventDate: r.administered_at ?? r.updated_at, severity: 'milestone', metadata: { bsa: num(r.bsa) },
     });
     return r;
   }
 
+  /** Closes the treatment day. Every ordered drug must be given, or stopped with a reason. */
   async completeAdministration(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-    const existing = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT id, status FROM plugin_oncology.chemo_orders WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      id, tenantId,
-    );
-    if (!existing.length) throw new NotFoundException(`Chemo order '${id}' not found`);
-    if (existing[0].status !== 'in_progress') throw new BadRequestException('Order must be in progress to complete');
+    const existing = await this.getOrderForDosing(id, tenantId);
+    if (existing.status !== 'in_progress') throw new BadRequestException('Order must be in progress to complete');
+    const administration = data.administrationDetails ?? existing.administration_details;
+    const { items } = await this.resolveOrderItems(existing);
+    this.rule(() => assertAdministrationComplete(orderedDrugs(items), administration));
 
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.chemo_orders SET
@@ -2425,31 +2696,22 @@ export class OncologyService {
         adverse_reactions = $4::jsonb,
         notes = COALESCE($5, notes),
         updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'in_progress' RETURNING *`,
       id, tenantId,
-      JSON.stringify(data.administrationDetails ?? []),
-      JSON.stringify(data.adverseReactions ?? []),
+      JSON.stringify(administration ?? []),
+      JSON.stringify(data.adverseReactions ?? existing.adverse_reactions ?? []),
       data.notes ?? null,
     );
+    if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     const r = results[0];
     await this.syncTreatmentDay(r.id, 'given');
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_completed',
-      eventDate: r.updated_at,
-      title: `Chemo Completed: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, protocolTotalCycles },
-      severity: 'milestone',
-    });
+    await this.logOrderEvent(r, 'chemo_completed', 'Chemo Completed', { eventDate: r.updated_at, severity: 'milestone' });
     return r;
   }
 
-  async holdChemoOrder(id: string, reason: string) {
+  async holdChemoOrder(id: string, reasonGiven: unknown) {
     const tenantId = this.getTenantId();
+    const reason = this.rule(() => requireReason(reasonGiven, 'put an order on hold'));
     const existing = await this.getOrderSnapshot(id, tenantId);
     this.rule(() => assertCanHold(existing));
     const results = await this.prisma.$queryRawUnsafe<any[]>(
@@ -2459,29 +2721,19 @@ export class OncologyService {
         updated_at = NOW()
       WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = $4 RETURNING *`,
       id, tenantId,
-      reason ? `\n[HELD] ${reason}` : '\n[HELD]',
+      `\n[HELD] ${reason}`,
       existing.status,
     );
     if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     const r = results[0];
     await this.syncTreatmentDay(r.id, 'held');
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_held',
-      eventDate: r.updated_at,
-      title: `Chemo Held: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, reason, protocolTotalCycles },
-      severity: 'warning',
-    });
+    await this.logOrderEvent(r, 'chemo_held', 'Chemo Held', { eventDate: r.updated_at, severity: 'warning', metadata: { reason } });
     return r;
   }
 
-  async cancelChemoOrder(id: string, reason: string) {
+  async cancelChemoOrder(id: string, reasonGiven: unknown) {
     const tenantId = this.getTenantId();
+    const reason = this.rule(() => requireReason(reasonGiven, 'cancel an order'));
     const existing = await this.getOrderSnapshot(id, tenantId);
     this.rule(() => assertCanCancel(existing));
     const results = await this.prisma.$queryRawUnsafe<any[]>(
@@ -2491,24 +2743,13 @@ export class OncologyService {
         updated_at = NOW()
       WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = $4 RETURNING *`,
       id, tenantId,
-      reason ? `\n[CANCELLED] ${reason}` : '\n[CANCELLED]',
+      `\n[CANCELLED] ${reason}`,
       existing.status,
     );
     if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     const r = results[0];
     await this.syncTreatmentDay(r.id, 'cancelled');
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_cancelled',
-      eventDate: r.updated_at,
-      title: `Chemo Cancelled: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, reason, protocolTotalCycles },
-      severity: 'warning',
-    });
+    await this.logOrderEvent(r, 'chemo_cancelled', 'Chemo Cancelled', { eventDate: r.updated_at, severity: 'warning', metadata: { reason } });
     return r;
   }
 
@@ -2516,10 +2757,12 @@ export class OncologyService {
    * held → pending. Earlier approval and verification are cleared because whatever caused
    * the hold (labs, patient condition) means the order must be signed off again.
    */
-  async resumeChemoOrder(id: string, reason: string) {
+  async resumeChemoOrder(id: string, reasonGiven: unknown) {
     const tenantId = this.getTenantId();
+    const reason = this.rule(() => requireReason(reasonGiven, 'resume an order'));
     const existing = await this.getOrderSnapshot(id, tenantId);
     this.rule(() => assertCanResume(existing));
+    await this.assertOrderPlanActive(id, tenantId);
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.chemo_orders SET
         status = 'pending',
@@ -2528,25 +2771,14 @@ export class OncologyService {
         administered_by = NULL, administered_at = NULL,
         notes = CONCAT(COALESCE(notes, ''), $3),
         updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'held' RETURNING *`,
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'held' AND ${PLAN_ACTIVE_SQL} RETURNING *`,
       id, tenantId,
-      reason ? `\n[RESUMED] ${reason}` : '\n[RESUMED]',
+      `\n[RESUMED] ${reason}`,
     );
     if (!results.length) throw new BadRequestException('Order status changed; reload and try again');
     const r = results[0];
     await this.syncTreatmentDay(r.id, 'ordered');
-    const protocolTotalCycles = await this.getProtocolTotalCycles(tenantId, r.protocol_id);
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_diagnosis_id ?? null,
-      eventType: 'chemo_resumed',
-      eventDate: r.updated_at,
-      title: `Chemo Resumed: ${r.protocol_name ?? r.protocol_code ?? 'Protocol'} C${r.cycle_number}D${r.day_number}`,
-      sourceEntity: 'chemo_order',
-      sourceId: r.id,
-      metadata: { protocol: r.protocol_name ?? r.protocol_code, cycleNumber: r.cycle_number, dayNumber: r.day_number, reason, protocolTotalCycles },
-      severity: 'info',
-    });
+    await this.logOrderEvent(r, 'chemo_resumed', 'Chemo Resumed', { eventDate: r.updated_at, severity: 'info', metadata: { reason } });
     return r;
   }
 
@@ -2984,6 +3216,8 @@ export class OncologyService {
         cd.clinical_status, cd.diagnosis_date, cd.metastatic_status, cd.icd_code,
         cd.grade AS diagnosis_grade, cd.histology_morphology AS diagnosis_histology,
         cd.laterality AS diagnosis_laterality,
+        (SELECT s.icdo_site_name FROM plugin_oncology.oncology_primary_site_master s
+         WHERE s.id = rp.treatment_site_id AND s.tenant_id = rp.tenant_id) AS treatment_site_name,
         p.mrn as patient_mrn, p.first_name as patient_first_name,
         p.last_name as patient_last_name, p.display_name as patient_display_name,
         p.gender as patient_gender, p.date_of_birth as patient_date_of_birth,
@@ -3010,144 +3244,282 @@ export class OncologyService {
     return { ...rest, patientDisplay: pd };
   }
 
+  /**
+   * Checks a whole prescription and works out its end date. Site and diagnosis
+   * are mandatory, laterality too when the site is paired.
+   */
+  private async checkRadiationPrescription(tenantId: string, rx: {
+    cancerProfileId?: unknown; treatmentIntent?: unknown; treatmentSiteId?: unknown; laterality?: unknown; modality?: unknown;
+    technique?: unknown; totalDoseGy?: unknown; dosePerFractionGy?: unknown; plannedFractions?: unknown; plannedStartDate?: unknown;
+    schedulePattern?: unknown;
+  }): Promise<{ pattern: SchedulePattern; plannedEndDate: string }> {
+    const errors: string[] = [];
+    if (!rx.cancerProfileId) errors.push('Cancer diagnosis is required');
+    if (!rx.treatmentIntent) errors.push('Treatment intent is required');
+    if (!rx.modality) errors.push('Modality is required');
+    if (rx.modality && rx.technique && !techniqueFits(String(rx.modality), String(rx.technique))) {
+      errors.push(`${rx.technique} cannot be given with ${rx.modality}`);
+    }
+    if (!rx.treatmentSiteId) errors.push('Treatment site is required');
+    else {
+      const site = await this.prisma.$queryRawUnsafe<any[]>(
+        `SELECT icdo_site_name, laterality_applicable FROM plugin_oncology.oncology_primary_site_master WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+        rx.treatmentSiteId, tenantId,
+      );
+      if (!site.length) errors.push('Treatment site not found');
+      else if (site[0].laterality_applicable && (!rx.laterality || rx.laterality === 'not_applicable')) {
+        errors.push(`Laterality is required for ${site[0].icdo_site_name}`);
+      }
+    }
+    const total = num(rx.totalDoseGy) ?? 0;
+    const perFraction = num(rx.dosePerFractionGy) ?? 0;
+    const fractions = num(rx.plannedFractions) ?? 0;
+    if (!(total > 0)) errors.push('Total dose must be more than 0');
+    if (!(perFraction > 0)) errors.push('Dose per fraction must be more than 0');
+    if (!Number.isInteger(fractions) || fractions < 1 || fractions > 100) errors.push('Number of fractions must be a whole number from 1 to 100');
+    else if (total > 0 && perFraction > 0) {
+      const mismatch = doseMismatch(total, perFraction, fractions);
+      if (mismatch) errors.push(mismatch);
+    }
+    const start = isoDay(rx.plannedStartDate);
+    if (!isIsoDate(start)) errors.push('Planned start date is required');
+    const { value: pattern, errors: patternErrors } = parsePattern(rx.schedulePattern);
+    errors.push(...patternErrors);
+    if (errors.length) throw new BadRequestException(errors.join('; '));
+    const end = plannedEndDate(start, fractions, pattern);
+    if (!end) throw new BadRequestException('The treatment pattern leaves no dates for the fractions');
+    return { pattern, plannedEndDate: end };
+  }
+
   async createRadiationPrescription(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-    const userId = this.getCurrentUserId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `INSERT INTO plugin_oncology.radiation_prescriptions (
-        id, tenant_id, patient_id, encounter_id, cancer_profile_id,
-        prescription_number, treatment_intent, treatment_site_id, laterality,
-        modality, technique, total_dose_gy, dose_per_fraction_gy, planned_fractions,
-        concurrent_chemo, planned_start_date, planned_end_date,
-        prescription_notes, prescribed_by, prescribed_at, status,
-        created_at, updated_at
-      ) VALUES (
-        gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid,
-        $5, $6, $7::uuid, $8,
-        $9, $10, $11::numeric, $12::numeric, $13,
-        $14, $15::date, $16::date,
-        $17, $18::uuid, NOW(), $19,
-        NOW(), NOW()
-      ) RETURNING *`,
-      tenantId,
-      data.patientId,
-      data.encounterId,
-      data.cancerProfileId ?? null,
-      data.prescriptionNumber ?? null,
-      data.treatmentIntent ?? null,
-      data.treatmentSiteId ?? null,
-      data.laterality ?? null,
-      data.modality ?? null,
-      data.technique ?? null,
-      data.totalDoseGy ?? null,
-      data.dosePerFractionGy ?? null,
-      data.plannedFractions ?? null,
-      data.concurrentChemo ?? false,
-      data.plannedStartDate ?? null,
-      data.plannedEndDate ?? null,
-      data.prescriptionNotes ?? null,
-      (data.prescribedBy as string) || userId,
-      data.status ?? 'DRAFT',
+    // The prescriber is always the signed-in user, so approval can require someone else
+    const prescriber = this.getCurrentUserId();
+    if (!prescriber) throw new BadRequestException('A signed-in user is required to prescribe radiation');
+    if (data.status && data.status !== 'DRAFT') throw new BadRequestException('A new prescription is a draft; it must then be approved');
+    const { pattern, plannedEndDate: endDate } = await this.checkRadiationPrescription(tenantId, data);
+
+    const diag = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT patient_id FROM plugin_oncology.cancer_diagnoses WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+      data.cancerProfileId, tenantId,
     );
-    const r = results[0];
+    if (!diag.length) throw new NotFoundException(`Cancer diagnosis '${String(data.cancerProfileId)}' not found`);
+    const patientId = diag[0].patient_id as string;
+    if (data.patientId && data.patientId !== patientId) throw new BadRequestException('The diagnosis belongs to a different patient');
+    if (data.encounterId) {
+      const enc = await this.prisma.$queryRawUnsafe<any[]>(
+        `SELECT 1 FROM public.encounters WHERE id = $1::uuid AND patient_id = $2::uuid AND tenant_id = $3::uuid`,
+        data.encounterId, patientId, tenantId,
+      );
+      if (!enc.length) throw new BadRequestException('encounterId is not an encounter of this patient');
+    }
+
+    const now = new Date();
+    const prefix = `RT-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}-`;
+    const r = await this.prisma.$transaction(async (tx) => {
+      // Serialises numbering per tenant so two prescriptions never share a number
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `radiation_prescription_number:${tenantId}`);
+      const rows = await tx.$queryRawUnsafe<any[]>(
+        `INSERT INTO plugin_oncology.radiation_prescriptions (
+          id, tenant_id, patient_id, encounter_id, cancer_profile_id,
+          prescription_number, treatment_intent, treatment_site_id, laterality,
+          modality, technique, total_dose_gy, dose_per_fraction_gy, planned_fractions,
+          concurrent_chemo, planned_start_date, planned_end_date, schedule_pattern,
+          prescription_notes, prescribed_by, prescribed_at, status,
+          created_at, updated_at
+        ) VALUES (
+          gen_random_uuid(), $1::uuid, $2::uuid, $3::uuid, $4::uuid,
+          $5 || LPAD((SELECT COALESCE(MAX(SUBSTRING(prescription_number FROM '[0-9]+$')::int), 0) + 1
+                      FROM plugin_oncology.radiation_prescriptions
+                      WHERE tenant_id = $1::uuid AND prescription_number ~ ('^' || $5 || '[0-9]+$'))::text, 5, '0'),
+          $6, $7::uuid, $8,
+          $9, $10, $11::numeric, $12::numeric, $13::int,
+          $14, $15::date, $16::date, $17::jsonb,
+          $18, $19::uuid, NOW(), 'DRAFT',
+          NOW(), NOW()
+        ) RETURNING *`,
+        tenantId,
+        patientId,
+        data.encounterId || null,
+        data.cancerProfileId,
+        prefix,
+        data.treatmentIntent,
+        data.treatmentSiteId,
+        data.laterality || null,
+        data.modality,
+        data.technique || null,
+        num(data.totalDoseGy),
+        num(data.dosePerFractionGy),
+        num(data.plannedFractions),
+        data.concurrentChemo ?? false,
+        isoDay(data.plannedStartDate),
+        endDate,
+        JSON.stringify(pattern),
+        data.prescriptionNotes || null,
+        prescriber,
+      );
+      return rows[0];
+    });
     await this.logTimelineEvent({
       patientId: r.patient_id,
       cancerDiagnosisId: r.cancer_profile_id ?? null,
       eventType: 'radiation_prescribed',
       eventDate: r.created_at,
-      title: `Radiation Prescribed: ${r.total_dose_gy != null ? `${r.total_dose_gy} Gy` : ''}${r.planned_fractions != null ? ` / ${r.planned_fractions} fx` : ''}`.trim() || 'Radiation Prescribed',
+      ...this.radiationPrescribedEvent(r),
       sourceEntity: 'radiation_prescription',
       sourceId: r.id,
-      metadata: {
-        totalDoseGy: r.total_dose_gy,
-        plannedFractions: r.planned_fractions,
-        modality: r.modality,
-        technique: r.technique,
-        treatmentIntent: r.treatment_intent,
-      },
       severity: 'info',
     });
     return r;
   }
 
-  async updateRadiationPrescription(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    await this.getRadiationPrescription(id);
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_prescriptions SET
-        treatment_intent    = COALESCE($3, treatment_intent),
-        laterality          = COALESCE($4, laterality),
-        modality            = COALESCE($5, modality),
-        technique           = COALESCE($6, technique),
-        total_dose_gy       = COALESCE($7::numeric, total_dose_gy),
-        dose_per_fraction_gy = COALESCE($8::numeric, dose_per_fraction_gy),
-        planned_fractions   = COALESCE($9, planned_fractions),
-        concurrent_chemo    = COALESCE($10, concurrent_chemo),
-        planned_start_date  = COALESCE($11::date, planned_start_date),
-        planned_end_date    = COALESCE($12::date, planned_end_date),
-        prescription_notes  = COALESCE($13, prescription_notes),
-        status              = COALESCE($14, status),
-        updated_at          = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      data.treatmentIntent ?? null,
-      data.laterality ?? null,
-      data.modality ?? null,
-      data.technique ?? null,
-      data.totalDoseGy ?? null,
-      data.dosePerFractionGy ?? null,
-      data.plannedFractions ?? null,
-      data.concurrentChemo ?? null,
-      data.plannedStartDate ?? null,
-      data.plannedEndDate ?? null,
-      data.prescriptionNotes ?? null,
-      data.status ?? null,
-    );
-    return results[0];
+  private radiationPrescribedEvent(r: Record<string, any>) {
+    return {
+      title: `Radiation Prescribed: ${num(r.total_dose_gy)} Gy / ${r.planned_fractions} fx`,
+      metadata: {
+        prescriptionNumber: r.prescription_number, totalDoseGy: num(r.total_dose_gy), plannedFractions: r.planned_fractions,
+        modality: r.modality, technique: r.technique, treatmentIntent: r.treatment_intent,
+      },
+    };
   }
 
+  /** A draft can be edited freely. Afterwards only the notes can change, or the prescription be cancelled with a reason. */
+  async updateRadiationPrescription(id: string, data: Record<string, unknown>) {
+    const tenantId = this.getTenantId();
+    const existing = await this.getRadiationPrescription(id);
+    const from = existing.status as string;
+    if (data.status !== undefined && data.status !== from) {
+      if (data.status !== 'CANCELLED') throw new BadRequestException('Status changes go through approve, activate and complete');
+      if (['COMPLETED', 'CANCELLED'].includes(from)) throw new BadRequestException(`A ${from.toLowerCase()} prescription cannot be cancelled`);
+      const reason = this.rule(() => requireReason(data.statusReason, 'cancel a prescription'));
+      const r = await this.updateRow('radiation_prescriptions', id, {}, {}, {
+        params: [`\n[CANCELLED] ${reason}`, from],
+        set: [`status = 'CANCELLED'`, `prescription_notes = CONCAT(COALESCE(prescription_notes, ''), $3::text)`],
+        where: 'status = $4',
+      });
+      if (!r) throw new BadRequestException('Prescription status changed; reload and try again');
+      return r;
+    }
+
+    const sent = (k: string) => data[k] !== undefined;
+    const fields: [string, string][] = [
+      ['cancerProfileId', 'cancer_profile_id'], ['treatmentIntent', 'treatment_intent'], ['treatmentSiteId', 'treatment_site_id'],
+      ['laterality', 'laterality'], ['modality', 'modality'], ['technique', 'technique'], ['totalDoseGy', 'total_dose_gy'],
+      ['dosePerFractionGy', 'dose_per_fraction_gy'], ['plannedFractions', 'planned_fractions'],
+      ['plannedStartDate', 'planned_start_date'], ['schedulePattern', 'schedule_pattern'],
+    ];
+    const clinical = [...fields.map(([k]) => k), 'concurrentChemo'].filter(sent);
+    if (from !== 'DRAFT' && clinical.length) {
+      throw new BadRequestException(`An ${from.toLowerCase()} prescription cannot be edited; cancel it and prescribe again`);
+    }
+    const update: Record<string, unknown> = { ...data, status: undefined };
+    if (clinical.length) {
+      const merged = Object.fromEntries(fields.map(([k, col]) => [k, sent(k) ? data[k] : existing[col]]));
+      const checked = await this.checkRadiationPrescription(tenantId, merged);
+      update.schedulePattern = checked.pattern;
+      update.plannedEndDate = checked.plannedEndDate;
+      if (sent('cancerProfileId')) {
+        const diag = await this.prisma.$queryRawUnsafe<any[]>(
+          `SELECT 1 FROM plugin_oncology.cancer_diagnoses WHERE id = $1::uuid AND tenant_id = $2::uuid AND patient_id = $3::uuid`,
+          data.cancerProfileId, tenantId, existing.patient_id,
+        );
+        if (!diag.length) throw new BadRequestException('The diagnosis belongs to a different patient');
+      }
+    }
+    const r = await this.updateRow('radiation_prescriptions', id, update, {
+      cancerProfileId: { column: 'cancer_profile_id', cast: 'uuid' },
+      treatmentIntent: { column: 'treatment_intent' },
+      treatmentSiteId: { column: 'treatment_site_id', cast: 'uuid' },
+      laterality: { column: 'laterality' },
+      modality: { column: 'modality' },
+      technique: { column: 'technique' },
+      totalDoseGy: { column: 'total_dose_gy', cast: 'numeric' },
+      dosePerFractionGy: { column: 'dose_per_fraction_gy', cast: 'numeric' },
+      plannedFractions: { column: 'planned_fractions', cast: 'int' },
+      concurrentChemo: { column: 'concurrent_chemo', required: 'Concurrent chemotherapy' },
+      plannedStartDate: { column: 'planned_start_date', cast: 'date' },
+      ...(clinical.length ? { plannedEndDate: { column: 'planned_end_date', cast: 'date' } } : {}),
+      schedulePattern: { column: 'schedule_pattern', cast: 'jsonb', required: 'Treatment pattern' },
+      prescriptionNotes: { column: 'prescription_notes' },
+    }, { params: [from], where: 'status = $3' });
+    if (!r) throw new BadRequestException('Prescription status changed; reload and try again');
+    if (clinical.length) await this.amendTimelineEvent({ sourceId: r.id, eventType: 'radiation_prescribed', ...this.radiationPrescribedEvent(r) });
+    return r;
+  }
+
+  /** DRAFT → APPROVED, by someone other than the prescriber. */
   async approveRadiationPrescription(id: string) {
     const tenantId = this.getTenantId();
-    // Approval is recorded separately so the original prescriber (prescribed_by) is preserved.
     const userId = this.getCurrentUserId();
     if (!userId) throw new BadRequestException('A signed-in user is required to approve a prescription');
+    const rx = await this.getRadiationPrescription(id);
+    if (rx.status !== 'DRAFT') throw new BadRequestException(`Only a draft prescription can be approved (this one is ${String(rx.status).toLowerCase()})`);
+    if (rx.prescribed_by && rx.prescribed_by.toLowerCase() === userId.toLowerCase()) {
+      throw new BadRequestException('The prescriber cannot approve their own prescription; a second clinician must approve it');
+    }
+    // Drafts saved before these checks existed may be incomplete
+    await this.checkRadiationPrescription(tenantId, {
+      cancerProfileId: rx.cancer_profile_id, treatmentIntent: rx.treatment_intent, treatmentSiteId: rx.treatment_site_id,
+      laterality: rx.laterality, modality: rx.modality, technique: rx.technique, totalDoseGy: rx.total_dose_gy,
+      dosePerFractionGy: rx.dose_per_fraction_gy, plannedFractions: rx.planned_fractions,
+      plannedStartDate: rx.planned_start_date, schedulePattern: rx.schedule_pattern,
+    });
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.radiation_prescriptions SET
         status = 'APPROVED', approved_by = $3::uuid, approved_at = NOW(), updated_at = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'DRAFT' RETURNING *`,
-      id, tenantId, userId,
+      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'DRAFT'
+        AND date_trunc('milliseconds', updated_at) = $4::timestamptz RETURNING *`,
+      id, tenantId, userId, rx.updated_at,
     );
-    if (!results.length) throw new BadRequestException('Prescription not found or not in DRAFT status');
+    if (!results.length) throw new BadRequestException('The prescription was changed while you were approving it; reload and review it again');
     return results[0];
+  }
+
+  /** What is still missing before treatment can start; empty when ready. */
+  private async radiationActivationGaps(rx: Record<string, any>, tenantId: string): Promise<string[]> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM plugin_oncology.radiation_simulations s
+           WHERE s.prescription_id = $1::uuid AND s.tenant_id = $2::uuid AND s.status = 'COMPLETED') AS simulations,
+         (SELECT COUNT(*)::int FROM plugin_oncology.radiation_treatment_plans tp
+           WHERE tp.prescription_id = $1::uuid AND tp.tenant_id = $2::uuid AND tp.planning_status = 'APPROVED' AND tp.status = 'ACTIVE') AS plans,
+         (SELECT COUNT(*)::int FROM plugin_oncology.radiation_fractions f
+           JOIN plugin_oncology.radiation_treatment_plans tp ON tp.id = f.treatment_plan_id
+           WHERE tp.prescription_id = $1::uuid AND tp.tenant_id = $2::uuid AND tp.planning_status = 'APPROVED' AND tp.status = 'ACTIVE'
+             AND f.status NOT IN ('MISSED','CANCELLED')) AS fractions`,
+      rx.id, tenantId,
+    );
+    const c = rows[0];
+    return [
+      !c.simulations && 'a completed simulation',
+      !c.plans && 'an approved treatment plan',
+      c.fractions < (rx.planned_fractions ?? 1) && `all ${rx.planned_fractions ?? ''} fractions on the approved plan (${c.fractions} scheduled)`,
+    ].filter(Boolean) as string[];
   }
 
   async activateRadiationPrescription(id: string) {
     const tenantId = this.getTenantId();
+    const rx = await this.getRadiationPrescription(id);
+    if (rx.status !== 'APPROVED') throw new BadRequestException(`Only an approved prescription can be activated (this one is ${String(rx.status).toLowerCase()})`);
+    const gaps = await this.radiationActivationGaps(rx, tenantId);
+    if (gaps.length) throw new BadRequestException(`Before treatment can start this prescription needs ${gaps.join(', ')}`);
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.radiation_prescriptions SET
         status = 'ACTIVE', updated_at = NOW()
       WHERE id = $1::uuid AND tenant_id = $2::uuid AND status = 'APPROVED' RETURNING *`,
       id, tenantId,
     );
-    if (!results.length) throw new BadRequestException('Prescription not found or not in APPROVED status');
-    const r = results[0];
-    await this.logTimelineEvent({
-      patientId: r.patient_id,
-      cancerDiagnosisId: r.cancer_profile_id ?? null,
-      eventType: 'radiation_started',
-      eventDate: r.updated_at,
-      title: `Radiation Started: ${r.modality ? `${r.modality} ` : ''}${r.total_dose_gy != null ? `${r.total_dose_gy} Gy` : ''}`.trim() || 'Radiation Started',
-      sourceEntity: 'radiation_prescription',
-      sourceId: r.id,
-      metadata: {
-        totalDoseGy: r.total_dose_gy,
-        plannedFractions: r.planned_fractions,
-        modality: r.modality,
-        technique: r.technique,
-      },
-      severity: 'milestone',
-    });
-    return r;
+    if (!results.length) throw new BadRequestException('Prescription status changed; reload and try again');
+    // "Radiation Started" goes on the timeline with the first delivered fraction
+    return results[0];
+  }
+
+  /** The prescription, for adding planning records to it. */
+  private async openRadiationPrescription(id: unknown): Promise<Record<string, any>> {
+    if (!id) throw new BadRequestException('prescriptionId is required');
+    const rx = await this.getRadiationPrescription(id as string);
+    if (['COMPLETED', 'CANCELLED'].includes(rx.status)) throw new BadRequestException(`The prescription is ${String(rx.status).toLowerCase()}`);
+    return rx;
   }
 
   // ============================================================
@@ -3182,6 +3554,7 @@ export class OncologyService {
   async createRadiationSimulation(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
     const userId = this.getCurrentUserId();
+    const rx = await this.openRadiationPrescription(data.prescriptionId);
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `INSERT INTO plugin_oncology.radiation_simulations (
         id, tenant_id, prescription_id, simulation_date, patient_position,
@@ -3208,61 +3581,40 @@ export class OncologyService {
       data.status ?? 'COMPLETED',
     );
     const r = results[0];
-    // Get patient_id from the linked prescription for the timeline event
-    const rxRows = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT patient_id, cancer_profile_id FROM plugin_oncology.radiation_prescriptions WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      data.prescriptionId, this.getTenantId(),
-    );
-    if (rxRows.length) {
-      await this.logTimelineEvent({
-        patientId: rxRows[0].patient_id,
-        cancerDiagnosisId: rxRows[0].cancer_profile_id ?? null,
-        eventType: 'simulation',
-        eventDate: r.simulation_date ?? r.created_at,
-        title: `CT Simulation Performed${r.scan_region ? `: ${r.scan_region}` : ''}`,
-        sourceEntity: 'radiation_prescription',
-        sourceId: r.prescription_id,
-        metadata: {
-          patientPosition: r.patient_position,
-          immobilizationDevice: r.immobilization_device,
-          contrastUsed: r.contrast_used,
-          scanRegion: r.scan_region,
-          tattooMarkingDone: r.tattoo_marking_done,
-        },
-        severity: 'info',
-      });
-    }
+    await this.logTimelineEvent({
+      patientId: rx.patient_id,
+      cancerDiagnosisId: rx.cancer_profile_id ?? null,
+      eventType: 'simulation',
+      eventDate: r.simulation_date ?? r.created_at,
+      title: `CT Simulation Performed${r.scan_region ? `: ${r.scan_region}` : ''}`,
+      sourceEntity: 'radiation_prescription',
+      sourceId: r.prescription_id,
+      metadata: {
+        patientPosition: r.patient_position,
+        immobilizationDevice: r.immobilization_device,
+        contrastUsed: r.contrast_used,
+        scanRegion: r.scan_region,
+        tattooMarkingDone: r.tattoo_marking_done,
+      },
+      severity: 'info',
+    });
     return r;
   }
 
   async updateRadiationSimulation(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_simulations SET
-        simulation_date      = COALESCE($3::timestamptz, simulation_date),
-        patient_position     = COALESCE($4, patient_position),
-        immobilization_device = COALESCE($5, immobilization_device),
-        contrast_used        = COALESCE($6, contrast_used),
-        scan_region          = COALESCE($7, scan_region),
-        setup_reference      = COALESCE($8, setup_reference),
-        tattoo_marking_done  = COALESCE($9, tattoo_marking_done),
-        simulation_notes     = COALESCE($10, simulation_notes),
-        status               = COALESCE($11, status),
-        updated_at           = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      data.simulationDate ?? null,
-      data.patientPosition ?? null,
-      data.immobilizationDevice ?? null,
-      data.contrastUsed ?? null,
-      data.scanRegion ?? null,
-      data.setupReference ?? null,
-      data.tattooMarkingDone ?? null,
-      data.simulationNotes ?? null,
-      data.status ?? null,
-    );
-    if (!results.length) throw new NotFoundException(`Radiation simulation '${id}' not found`);
-    return results[0];
+    const r = await this.updateRow('radiation_simulations', id, data, {
+      simulationDate: { column: 'simulation_date', cast: 'timestamptz' },
+      patientPosition: { column: 'patient_position' },
+      immobilizationDevice: { column: 'immobilization_device' },
+      contrastUsed: { column: 'contrast_used', required: 'Contrast used' },
+      scanRegion: { column: 'scan_region' },
+      setupReference: { column: 'setup_reference' },
+      tattooMarkingDone: { column: 'tattoo_marking_done', required: 'Tattoo marking' },
+      simulationNotes: { column: 'simulation_notes' },
+      status: { column: 'status', required: 'Status' },
+    });
+    if (!r) throw new NotFoundException(`Radiation simulation '${id}' not found`);
+    return r;
   }
 
   // ============================================================
@@ -3310,9 +3662,16 @@ export class OncologyService {
     return rows[0];
   }
 
+  /** Approval goes through approveRadiationPlan; a request body can never set it. */
+  private assertPlanningStatus(value: unknown): void {
+    if (value === 'APPROVED') throw new BadRequestException('A plan is approved with the approve action, not by setting its status');
+  }
+
   async createRadiationPlan(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
     const userId = this.getCurrentUserId();
+    await this.openRadiationPrescription(data.prescriptionId);
+    this.assertPlanningStatus(data.planningStatus);
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `INSERT INTO plugin_oncology.radiation_treatment_plans (
         id, tenant_id, prescription_id, simulation_id,
@@ -3348,44 +3707,35 @@ export class OncologyService {
   }
 
   async updateRadiationPlan(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_treatment_plans SET
-        simulation_id           = COALESCE($3::uuid, simulation_id),
-        external_plan_reference = COALESCE($4, external_plan_reference),
-        planning_system         = COALESCE($5, planning_system),
-        planning_status         = COALESCE($6, planning_status),
-        planner_id              = COALESCE($7::uuid, planner_id),
-        physicist_id            = COALESCE($8::uuid, physicist_id),
-        radiation_oncologist_id = COALESCE($9::uuid, radiation_oncologist_id),
-        contouring_completed    = COALESCE($10, contouring_completed),
-        physics_qa_completed    = COALESCE($11, physics_qa_completed),
-        treatment_machine       = COALESCE($12, treatment_machine),
-        plan_notes              = COALESCE($13, plan_notes),
-        status                  = COALESCE($14, status),
-        updated_at              = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      data.simulationId ?? null,
-      data.externalPlanReference ?? null,
-      data.planningSystem ?? null,
-      data.planningStatus ?? null,
-      data.plannerId ?? null,
-      data.physicistId ?? null,
-      data.radiationOncologistId ?? null,
-      data.contouringCompleted ?? null,
-      data.physicsQaCompleted ?? null,
-      data.treatmentMachine ?? null,
-      data.planNotes ?? null,
-      data.status ?? null,
-    );
-    if (!results.length) throw new NotFoundException(`Radiation treatment plan '${id}' not found`);
-    return results[0];
+    const existing = await this.getRadiationPlan(id);
+    if (data.planningStatus !== existing.planning_status) this.assertPlanningStatus(data.planningStatus);
+    if (existing.planning_status === 'APPROVED') {
+      const locked = Object.keys(data).filter((k) => data[k] !== undefined && !['treatmentMachine', 'planNotes', 'planningStatus'].includes(k));
+      if (locked.length || (data.planningStatus !== undefined && data.planningStatus !== 'APPROVED')) {
+        throw new BadRequestException('An approved plan is locked; only its machine and notes can change');
+      }
+    }
+    const r = await this.updateRow('radiation_treatment_plans', id, data, {
+      simulationId: { column: 'simulation_id', cast: 'uuid' },
+      externalPlanReference: { column: 'external_plan_reference' },
+      planningSystem: { column: 'planning_system' },
+      planningStatus: { column: 'planning_status', required: 'Planning status' },
+      plannerId: { column: 'planner_id', cast: 'uuid' },
+      physicistId: { column: 'physicist_id', cast: 'uuid' },
+      radiationOncologistId: { column: 'radiation_oncologist_id', cast: 'uuid' },
+      contouringCompleted: { column: 'contouring_completed', required: 'Contouring' },
+      physicsQaCompleted: { column: 'physics_qa_completed', required: 'Physics QA' },
+      treatmentMachine: { column: 'treatment_machine' },
+      planNotes: { column: 'plan_notes' },
+      status: { column: 'status', required: 'Status' },
+    });
+    return r!;
   }
 
   async approveRadiationPlan(id: string) {
     const tenantId = this.getTenantId();
     const userId = this.getCurrentUserId();
+    if (!userId) throw new BadRequestException('A signed-in user is required to approve a plan');
     const results = await this.prisma.$queryRawUnsafe<any[]>(
       `UPDATE plugin_oncology.radiation_treatment_plans SET
         planning_status = 'APPROVED', approved_by = $3::uuid, approved_at = NOW(), updated_at = NOW()
@@ -3411,95 +3761,271 @@ export class OncologyService {
     return { data: rows };
   }
 
+  /** Fractions that count towards the prescription (not missed or cancelled), over all its plans. */
+  private async radiationCourse(db: Pick<PrismaService, '$queryRawUnsafe'>, prescriptionId: string, tenantId: string) {
+    return db.$queryRawUnsafe<any[]>(
+      `SELECT f.* FROM plugin_oncology.radiation_fractions f
+       JOIN plugin_oncology.radiation_treatment_plans tp ON tp.id = f.treatment_plan_id
+       WHERE tp.prescription_id = $1::uuid AND f.tenant_id = $2::uuid AND f.status NOT IN ('MISSED','CANCELLED')
+       ORDER BY f.planned_date NULLS LAST, f.fraction_number`,
+      prescriptionId, tenantId,
+    );
+  }
+
+  /** Keeps the prescription's end date on its last fraction. Returns the new date. */
+  private async refreshRadiationEndDate(db: Pick<PrismaService, '$queryRawUnsafe'>, prescriptionId: string, tenantId: string): Promise<string | null> {
+    const rows = await db.$queryRawUnsafe<any[]>(
+      `UPDATE plugin_oncology.radiation_prescriptions SET
+         planned_end_date = COALESCE((
+           SELECT MAX(f.planned_date) FROM plugin_oncology.radiation_fractions f
+           JOIN plugin_oncology.radiation_treatment_plans tp ON tp.id = f.treatment_plan_id
+           WHERE tp.prescription_id = $1::uuid AND f.status NOT IN ('MISSED','CANCELLED')), planned_end_date),
+         updated_at = NOW()
+       WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING planned_end_date`,
+      prescriptionId, tenantId,
+    );
+    return rows[0]?.planned_end_date ? isoDay(rows[0].planned_end_date) : null;
+  }
+
+  /**
+   * Schedules the fractions the prescription still needs. Count and dose come from
+   * the prescription; a request that says otherwise is rejected.
+   */
   async bulkCreateFractions(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-    const planId = data.treatmentPlanId as string;
-    const count = data.fractionCount as number;
-    const dosePerFraction = data.dosePerFractionGy ?? null;
-    const startDate = data.startDate ? new Date(data.startDate as string) : null;
-    const machine = data.treatmentMachine ?? null;
+    const plan = await this.getRadiationPlan(data.treatmentPlanId as string);
+    const rx = await this.openRadiationPrescription(plan.prescription_id);
+    if (plan.status !== 'ACTIVE') throw new BadRequestException('The treatment plan is not active');
+    const perFraction = num(rx.dose_per_fraction_gy) ?? 0;
+    const planned = Number(rx.planned_fractions) || 0;
+    const total = num(rx.total_dose_gy) ?? 0;
+    if (!(perFraction > 0) || !planned || !(total > 0)) throw new BadRequestException('The prescription has no dose or number of fractions');
+    const mismatch = doseMismatch(total, perFraction, planned);
+    if (mismatch) throw new BadRequestException(`The prescription does not add up: ${mismatch}`);
 
-    const insertValues: string[] = [];
-    const params: unknown[] = [tenantId, planId];
-    let idx = 3;
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRawUnsafe(`SELECT id FROM plugin_oncology.radiation_prescriptions WHERE id = $1::uuid FOR UPDATE`, rx.id);
+      const course = await this.radiationCourse(tx as unknown as PrismaService, rx.id, tenantId);
+      const remaining = planned - course.length;
+      if (remaining <= 0) throw new BadRequestException(`All ${planned} prescribed fractions are already scheduled`);
+      const count = data.fractionCount === undefined || data.fractionCount === null || data.fractionCount === '' ? remaining : Number(data.fractionCount);
+      if (count !== remaining) throw new BadRequestException(`The prescription needs ${remaining} more fraction${remaining === 1 ? '' : 's'}, not ${count}`);
+      const dose = num(data.dosePerFractionGy) ?? perFraction;
+      if (Math.abs(dose - perFraction) > 0.001) throw new BadRequestException(`The prescribed dose is ${perFraction} Gy per fraction, not ${dose} Gy`);
+      const startDate = isoDay(data.startDate) || isoDay(rx.planned_start_date);
+      if (!isIsoDate(startDate)) throw new BadRequestException('startDate (YYYY-MM-DD) is required');
+      const { value: pattern, errors } = parsePattern(data.schedulePattern ?? rx.schedule_pattern);
+      if (errors.length) throw new BadRequestException(errors.join('; '));
 
-    for (let i = 1; i <= count; i++) {
-      let plannedDate: string | null = null;
-      if (startDate) {
-        const d = new Date(startDate);
-        d.setDate(d.getDate() + (i - 1));
-        plannedDate = d.toISOString().substring(0, 10);
-      }
-      insertValues.push(
-        `(gen_random_uuid(), $1::uuid, $2::uuid, $${idx++}, $${idx++}::date, $${idx++}::numeric, $${idx++}, 'SCHEDULED', NOW(), NOW())`,
+      const last = await tx.$queryRawUnsafe<[{ n: number }]>(
+        `SELECT COALESCE(MAX(fraction_number), 0)::int AS n FROM plugin_oncology.radiation_fractions WHERE treatment_plan_id = $1::uuid`, plan.id,
       );
-      params.push(i, plannedDate, dosePerFraction, machine);
-    }
-
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `INSERT INTO plugin_oncology.radiation_fractions
-         (id, tenant_id, treatment_plan_id, fraction_number, planned_date, planned_dose_gy, treatment_machine, status, created_at, updated_at)
-       VALUES ${insertValues.join(', ')}
-       ON CONFLICT (treatment_plan_id, fraction_number) DO NOTHING
-       RETURNING *`,
-      ...params,
-    );
-    return results;
+      const fractions = planFractions({ startDate, count, dosePerFraction: perFraction, pattern, firstNumber: last[0].n + 1 });
+      if (fractions.length < count) throw new BadRequestException('The treatment pattern leaves no dates for the fractions');
+      const rows = await tx.$queryRawUnsafe<any[]>(
+        `INSERT INTO plugin_oncology.radiation_fractions
+           (id, tenant_id, treatment_plan_id, fraction_number, planned_date, planned_dose_gy, treatment_machine, status, created_at, updated_at)
+         SELECT gen_random_uuid(), $1::uuid, $2::uuid, f.n, f.d::date, $4::numeric, $5, 'SCHEDULED', NOW(), NOW()
+         FROM jsonb_to_recordset($3::jsonb) AS f(n int, d text)
+         RETURNING *`,
+        tenantId, plan.id, JSON.stringify(fractions.map((f) => ({ n: f.fractionNumber, d: f.date }))),
+        perFraction, data.treatmentMachine || plan.treatment_machine || null,
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE plugin_oncology.radiation_prescriptions SET schedule_pattern = $2::jsonb,
+           planned_start_date = CASE WHEN $4 THEN $3::date ELSE planned_start_date END
+         WHERE id = $1::uuid`,
+        rx.id, JSON.stringify(pattern), startDate, course.length === 0,
+      );
+      await this.refreshRadiationEndDate(tx as unknown as PrismaService, rx.id, tenantId);
+      return rows.sort((a, b) => a.fraction_number - b.fraction_number);
+    });
   }
 
+  private async getFractionContext(db: Pick<PrismaService, '$queryRawUnsafe'>, id: string, tenantId: string): Promise<Record<string, any>> {
+    const rows = await db.$queryRawUnsafe<any[]>(
+      `SELECT f.*, tp.prescription_id, tp.planning_status, tp.status AS plan_status
+       FROM plugin_oncology.radiation_fractions f
+       JOIN plugin_oncology.radiation_treatment_plans tp ON tp.id = f.treatment_plan_id
+       WHERE f.id = $1::uuid AND f.tenant_id = $2::uuid`,
+      id, tenantId,
+    );
+    if (!rows.length) throw new NotFoundException(`Radiation fraction '${id}' not found`);
+    return rows[0];
+  }
+
+  /** Re-dates or annotates a fraction. Delivering and missing have their own actions. */
   async updateRadiationFraction(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_fractions SET
-        planned_date          = COALESCE($3::date, planned_date),
-        actual_date           = COALESCE($4::timestamptz, actual_date),
-        planned_dose_gy       = COALESCE($5::numeric, planned_dose_gy),
-        delivered_dose_gy     = COALESCE($6::numeric, delivered_dose_gy),
-        treatment_machine     = COALESCE($7, treatment_machine),
-        radiation_therapist_id = COALESCE($8::uuid, radiation_therapist_id),
-        status                = COALESCE($9, status),
-        interruption_reason   = COALESCE($10, interruption_reason),
-        verification_completed = COALESCE($11, verification_completed),
-        updated_at            = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      data.plannedDate ?? null,
-      data.actualDate ?? null,
-      data.plannedDoseGy ?? null,
-      data.deliveredDoseGy ?? null,
-      data.treatmentMachine ?? null,
-      data.radiationTherapistId ?? null,
-      data.status ?? null,
-      data.interruptionReason ?? null,
-      data.verificationCompleted ?? null,
-    );
-    if (!results.length) throw new NotFoundException(`Radiation fraction '${id}' not found`);
-    return results[0];
+    const existing = await this.getFractionContext(this.prisma, id, tenantId);
+    if (data.status === 'MISSED' && existing.status !== 'MISSED') {
+      return (await this.missFraction(id, { reason: data.interruptionReason, makeUp: 'none' })).fraction;
+    }
+    if (data.status !== undefined && data.status !== existing.status) {
+      throw new BadRequestException('Use the deliver, miss or move action to change a fraction');
+    }
+    if (data.plannedDoseGy !== undefined || data.deliveredDoseGy !== undefined || data.actualDate !== undefined) {
+      throw new BadRequestException('Doses come from the prescription and are recorded when the fraction is delivered');
+    }
+    const open = ['SCHEDULED', 'RESCHEDULED'].includes(existing.status);
+    const moved = data.plannedDate !== undefined && isoDay(data.plannedDate) !== isoDay(existing.planned_date);
+    if (moved && !open) throw new BadRequestException(`A ${String(existing.status).toLowerCase()} fraction cannot be moved`);
+    if (moved) await this.assertFractionDateFree(this.prisma, existing.prescription_id, tenantId, data.plannedDate, id);
+    const r = await this.updateRow('radiation_fractions', id, data, {
+      plannedDate: { column: 'planned_date', cast: 'date', required: 'Planned date' },
+      treatmentMachine: { column: 'treatment_machine' },
+      radiationTherapistId: { column: 'radiation_therapist_id', cast: 'uuid' },
+      interruptionReason: { column: 'interruption_reason' },
+      verificationCompleted: { column: 'verification_completed', required: 'Verification' },
+    }, moved ? { set: [`status = 'RESCHEDULED'`] } : {});
+    if (moved) await this.refreshRadiationEndDate(this.prisma, existing.prescription_id, tenantId);
+    return r;
   }
 
+  /** At most two fractions of a course on one day. */
+  private async assertFractionDateFree(db: Pick<PrismaService, '$queryRawUnsafe'>, prescriptionId: string, tenantId: string, date: unknown, exceptId: string) {
+    if (!isIsoDate(date)) throw new BadRequestException('Choose a date (YYYY-MM-DD)');
+    const course = await this.radiationCourse(db, prescriptionId, tenantId);
+    if (course.filter((f) => f.id !== exceptId && isoDay(f.planned_date) === date).length >= 2) {
+      throw new BadRequestException(`Two fractions are already planned on ${date}`);
+    }
+  }
+
+  /**
+   * Records a delivered fraction. Needs an active prescription and an approved plan;
+   * a dose other than planned needs a reason, and the course can never exceed the
+   * prescribed total.
+   */
   async deliverFraction(id: string, data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
     const userId = this.getCurrentUserId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_fractions SET
-        status                  = 'DELIVERED',
-        actual_date             = COALESCE($3::timestamptz, NOW()),
-        delivered_dose_gy       = $4::numeric,
-        treatment_machine       = COALESCE($5, treatment_machine),
-        radiation_therapist_id  = COALESCE($6::uuid, $7::uuid),
-        verification_completed  = COALESCE($8, verification_completed),
-        updated_at              = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid AND status IN ('SCHEDULED','RESCHEDULED') RETURNING *`,
-      id, tenantId,
-      data.actualDate ?? null,
-      data.deliveredDoseGy,
-      data.treatmentMachine ?? null,
-      data.radiationTherapistId ?? null,
-      userId,
-      data.verificationCompleted ?? null,
-    );
-    if (!results.length) throw new BadRequestException('Fraction not found or not in SCHEDULED/RESCHEDULED status');
-    return results[0];
+    if (!userId) throw new BadRequestException('A signed-in user is required to deliver a fraction');
+    const when = data.actualDate ? new Date(data.actualDate as string) : new Date();
+    if (Number.isNaN(when.getTime())) throw new BadRequestException('Delivery time is not a valid date and time');
+    if (when.getTime() > Date.now() + 5 * 60_000) throw new BadRequestException('Delivery time cannot be in the future');
+
+    const { fraction, rx, first } = await this.prisma.$transaction(async (tx) => {
+      const db = tx as unknown as PrismaService;
+      const context = await this.getFractionContext(db, id, tenantId);
+      // Locking the prescription makes the running total safe against a second delivery at the same moment
+      const rxRows = await tx.$queryRawUnsafe<any[]>(
+        `SELECT * FROM plugin_oncology.radiation_prescriptions WHERE id = $1::uuid AND tenant_id = $2::uuid FOR UPDATE`,
+        context.prescription_id, tenantId,
+      );
+      const rxRow = rxRows[0];
+      const f = await this.getFractionContext(db, id, tenantId);
+      if (rxRow.status !== 'ACTIVE') throw new BadRequestException(`Fractions can be delivered only while the prescription is active (it is ${String(rxRow.status).toLowerCase()})`);
+      if (f.planning_status !== 'APPROVED' || f.plan_status !== 'ACTIVE') throw new BadRequestException('The treatment plan is not approved');
+      if (!['SCHEDULED', 'RESCHEDULED'].includes(f.status)) throw new BadRequestException(`This fraction is already ${String(f.status).toLowerCase()}`);
+
+      const planned = num(f.planned_dose_gy) ?? num(rxRow.dose_per_fraction_gy);
+      const dose = num(data.deliveredDoseGy) ?? planned;
+      if (!dose || !(dose > 0)) throw new BadRequestException('Delivered dose must be more than 0 Gy');
+      const reason = typeof data.doseVarianceReason === 'string' ? data.doseVarianceReason.trim() : '';
+      const differs = planned === null || Math.abs(dose - planned) > 0.001;
+      if (differs && !reason) throw new BadRequestException(`The planned dose is ${planned ?? 'not set'} Gy; give a reason for delivering ${dose} Gy`);
+
+      const delivered = (await this.radiationCourse(db, rxRow.id, tenantId)).filter((x) => x.status === 'DELIVERED');
+      const sum = delivered.reduce((s, x) => s + (num(x.delivered_dose_gy) ?? 0), 0);
+      const total = num(rxRow.total_dose_gy) ?? 0;
+      if (sum + dose > total + doseTolerance(rxRow.planned_fractions ?? 1)) {
+        throw new BadRequestException(`${Math.round((sum + dose) * 100) / 100} Gy would exceed the prescribed total of ${total} Gy (${Math.round(sum * 100) / 100} Gy delivered so far)`);
+      }
+      const gap = Number(rxRow.schedule_pattern?.minGapHours) || DEFAULT_MIN_GAP_HOURS;
+      const close = delivered.find((x) => x.actual_date && Math.abs(new Date(x.actual_date).getTime() - when.getTime()) < gap * 3_600_000);
+      if (close) throw new BadRequestException(`Fraction ${close.fraction_number} was delivered less than ${gap} hours from this time`);
+
+      const rows = await tx.$queryRawUnsafe<any[]>(
+        `UPDATE plugin_oncology.radiation_fractions SET
+          status                  = 'DELIVERED',
+          actual_date             = $3::timestamptz,
+          delivered_dose_gy       = $4::numeric,
+          dose_variance_reason    = $5,
+          treatment_machine       = COALESCE($6, treatment_machine),
+          radiation_therapist_id  = $7::uuid,
+          verification_completed  = COALESCE($8, verification_completed),
+          updated_at              = NOW()
+        WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
+        id, tenantId, when.toISOString(), dose, differs ? reason : null,
+        data.treatmentMachine || null, data.radiationTherapistId || userId, data.verificationCompleted ?? null,
+      );
+      return { fraction: rows[0], rx: rxRow, first: delivered.length === 0 };
+    });
+
+    if (first) {
+      await this.logTimelineEvent({
+        patientId: rx.patient_id,
+        cancerDiagnosisId: rx.cancer_profile_id ?? null,
+        eventType: 'radiation_started',
+        eventDate: fraction.actual_date,
+        title: `Radiation Started: ${rx.modality ? `${rx.modality} ` : ''}${num(rx.total_dose_gy)} Gy`,
+        sourceEntity: 'radiation_prescription',
+        sourceId: rx.id,
+        metadata: {
+          totalDoseGy: num(rx.total_dose_gy), plannedFractions: rx.planned_fractions, modality: rx.modality, technique: rx.technique,
+        },
+        severity: 'milestone',
+      });
+    }
+    return fraction;
+  }
+
+  /**
+   * Marks a fraction missed and, unless told otherwise, adds a make-up fraction:
+   * 'append' puts it on the next treatment day after the course, 'date' on a chosen
+   * day, 'none' leaves the course short.
+   */
+  async missFraction(id: string, data: Record<string, unknown>) {
+    const tenantId = this.getTenantId();
+    const reason = this.rule(() => requireReason(data.reason, 'mark a fraction as missed'));
+    const makeUp = (data.makeUp as string) ?? 'append';
+    if (!['append', 'date', 'none'].includes(makeUp)) throw new BadRequestException('makeUp must be append, date or none');
+
+    return this.prisma.$transaction(async (tx) => {
+      const db = tx as unknown as PrismaService;
+      const f = await this.getFractionContext(db, id, tenantId);
+      const rx = (await tx.$queryRawUnsafe<any[]>(
+        `SELECT * FROM plugin_oncology.radiation_prescriptions WHERE id = $1::uuid AND tenant_id = $2::uuid FOR UPDATE`, f.prescription_id, tenantId,
+      ))[0];
+      const missed = await tx.$queryRawUnsafe<any[]>(
+        `UPDATE plugin_oncology.radiation_fractions SET status = 'MISSED', interruption_reason = $3, updated_at = NOW()
+         WHERE id = $1::uuid AND tenant_id = $2::uuid AND status IN ('SCHEDULED','RESCHEDULED') RETURNING *`,
+        id, tenantId, reason,
+      );
+      if (!missed.length) throw new BadRequestException(`A ${String(f.status).toLowerCase()} fraction cannot be marked missed`);
+
+      let replacement: Record<string, any> | null = null;
+      if (makeUp !== 'none') {
+        let date: string;
+        if (makeUp === 'date') {
+          date = String(data.date ?? '');
+          await this.assertFractionDateFree(db, f.prescription_id, tenantId, date, id);
+          if (f.planned_date && date < isoDay(f.planned_date)) throw new BadRequestException('The make-up date is before the missed date');
+        } else {
+          const { value: pattern } = parsePattern(rx.schedule_pattern);
+          const course = await this.radiationCourse(db, f.prescription_id, tenantId);
+          const last = [isoDay(f.planned_date), ...course.map((x) => isoDay(x.planned_date))].filter(Boolean).sort().at(-1) || isoDay(new Date());
+          const perDay = sessionsPerDay(pattern);
+          // A twice-daily course may have room for one more on its last day
+          const onLast = course.filter((x) => isoDay(x.planned_date) === last).length;
+          date = onLast > 0 && onLast < perDay && isTreatmentDate(last, pattern)
+            ? last
+            : treatmentDates(shiftDate(last, 1), 1, pattern)[0]!;
+        }
+        const added = await tx.$queryRawUnsafe<any[]>(
+          `INSERT INTO plugin_oncology.radiation_fractions
+             (id, tenant_id, treatment_plan_id, fraction_number, planned_date, planned_dose_gy, treatment_machine, status, created_at, updated_at)
+           SELECT gen_random_uuid(), $1::uuid, $2::uuid,
+                  (SELECT MAX(fraction_number) + 1 FROM plugin_oncology.radiation_fractions WHERE treatment_plan_id = $2::uuid),
+                  $3::date, $4::numeric, $5, 'SCHEDULED', NOW(), NOW()
+           RETURNING *`,
+          tenantId, f.treatment_plan_id, date, num(f.planned_dose_gy) ?? num(rx.dose_per_fraction_gy), f.treatment_machine,
+        );
+        replacement = added[0];
+      }
+      const endDate = await this.refreshRadiationEndDate(db, f.prescription_id, tenantId);
+      return { fraction: missed[0], replacement, plannedEndDate: endDate };
+    });
   }
 
   // ============================================================
@@ -3558,29 +4084,17 @@ export class OncologyService {
   }
 
   async updateOnTreatmentReview(id: string, data: Record<string, unknown>) {
-    const tenantId = this.getTenantId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `UPDATE plugin_oncology.radiation_on_treatment_reviews SET
-        review_date              = COALESCE($3::timestamptz, review_date),
-        week_number              = COALESCE($4, week_number),
-        toxicity_grade           = COALESCE($5, toxicity_grade),
-        pain_score               = COALESCE($6, pain_score),
-        weight_kg                = COALESCE($7::numeric, weight_kg),
-        treatment_break_required = COALESCE($8, treatment_break_required),
-        review_notes             = COALESCE($9, review_notes),
-        updated_at               = NOW()
-      WHERE id = $1::uuid AND tenant_id = $2::uuid RETURNING *`,
-      id, tenantId,
-      data.reviewDate ?? null,
-      data.weekNumber ?? null,
-      data.toxicityGrade ?? null,
-      data.painScore ?? null,
-      data.weightKg ?? null,
-      data.treatmentBreakRequired ?? null,
-      data.reviewNotes ?? null,
-    );
-    if (!results.length) throw new NotFoundException(`On-treatment review '${id}' not found`);
-    return results[0];
+    const r = await this.updateRow('radiation_on_treatment_reviews', id, data, {
+      reviewDate: { column: 'review_date', cast: 'timestamptz', required: 'Review date' },
+      weekNumber: { column: 'week_number' },
+      toxicityGrade: { column: 'toxicity_grade' },
+      painScore: { column: 'pain_score' },
+      weightKg: { column: 'weight_kg', cast: 'numeric' },
+      treatmentBreakRequired: { column: 'treatment_break_required', required: 'Treatment break' },
+      reviewNotes: { column: 'review_notes' },
+    });
+    if (!r) throw new NotFoundException(`On-treatment review '${id}' not found`);
+    return r;
   }
 
   // ============================================================
@@ -3598,85 +4112,114 @@ export class OncologyService {
     return rows[0];
   }
 
+  /**
+   * Closes a course. Delivered fractions and dose are added up here, never taken
+   * from the request; stopping short needs a reason.
+   */
   async createCompletionSummary(data: Record<string, unknown>) {
     const tenantId = this.getTenantId();
     const userId = this.getCurrentUserId();
-    const results = await this.prisma.$queryRawUnsafe<any[]>(
-      `INSERT INTO plugin_oncology.radiation_completion_summaries (
-        id, tenant_id, prescription_id, completion_date,
-        planned_total_dose_gy, delivered_total_dose_gy,
-        planned_fractions, delivered_fractions,
-        interruptions, interruption_notes,
-        acute_toxicity_summary, response_assessment_plan, followup_plan,
-        completed_by, created_at, updated_at
-      ) VALUES (
-        gen_random_uuid(), $1::uuid, $2::uuid, $3::date,
-        $4::numeric, $5::numeric,
-        $6, $7,
-        $8, $9,
-        $10, $11, $12,
-        $13::uuid, NOW(), NOW()
-      ) ON CONFLICT (prescription_id) DO UPDATE SET
-        completion_date          = EXCLUDED.completion_date,
-        planned_total_dose_gy    = EXCLUDED.planned_total_dose_gy,
-        delivered_total_dose_gy  = EXCLUDED.delivered_total_dose_gy,
-        planned_fractions        = EXCLUDED.planned_fractions,
-        delivered_fractions      = EXCLUDED.delivered_fractions,
-        interruptions            = EXCLUDED.interruptions,
-        interruption_notes       = EXCLUDED.interruption_notes,
-        acute_toxicity_summary   = EXCLUDED.acute_toxicity_summary,
-        response_assessment_plan = EXCLUDED.response_assessment_plan,
-        followup_plan            = EXCLUDED.followup_plan,
-        completed_by             = EXCLUDED.completed_by,
-        updated_at               = NOW()
-      RETURNING *`,
-      tenantId,
-      data.prescriptionId,
-      data.completionDate ?? null,
-      data.plannedTotalDoseGy ?? null,
-      data.deliveredTotalDoseGy ?? null,
-      data.plannedFractions ?? null,
-      data.deliveredFractions ?? null,
-      data.interruptions ?? false,
-      data.interruptionNotes ?? null,
-      data.acuteToxicitySummary ?? null,
-      data.responseAssessmentPlan ?? null,
-      data.followupPlan ?? null,
-      (data.completedBy as string) || userId,
-    );
+    if (!data.prescriptionId) throw new BadRequestException('prescriptionId is required');
+    const rx = await this.getRadiationPrescription(data.prescriptionId as string);
+    if (!['ACTIVE', 'COMPLETED'].includes(rx.status)) throw new BadRequestException(`A ${String(rx.status).toLowerCase()} prescription cannot be completed`);
 
-    // Also mark prescription as COMPLETED
-    await this.prisma.$queryRawUnsafe(
-      `UPDATE plugin_oncology.radiation_prescriptions SET status = 'COMPLETED', updated_at = NOW()
-       WHERE id = $1::uuid AND tenant_id = $2::uuid AND status != 'CANCELLED'`,
-      data.prescriptionId, tenantId,
+    const counts = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT COUNT(*) FILTER (WHERE f.status = 'DELIVERED')::int AS delivered,
+              COALESCE(SUM(f.delivered_dose_gy) FILTER (WHERE f.status = 'DELIVERED'), 0) AS dose,
+              COUNT(*) FILTER (WHERE f.status = 'MISSED')::int AS missed,
+              MAX(f.actual_date) AS last_delivered
+       FROM plugin_oncology.radiation_fractions f
+       JOIN plugin_oncology.radiation_treatment_plans tp ON tp.id = f.treatment_plan_id
+       WHERE tp.prescription_id = $1::uuid AND f.tenant_id = $2::uuid`,
+      rx.id, tenantId,
     );
+    const delivered = counts[0].delivered as number;
+    const dose = num(counts[0].dose) ?? 0;
+    const planned = Number(rx.planned_fractions) || 0;
+    const total = num(rx.total_dose_gy) ?? 0;
+    const short = delivered < planned || dose < total - doseTolerance(planned || 1);
+    const earlyReason = short
+      ? this.rule(() => requireReason(data.earlyCompletionReason, `complete the course with ${delivered} of ${planned} fractions (${dose} of ${total} Gy) delivered`))
+      : null;
 
-    const r = results[0];
-    // Get patient_id and cancer_profile_id from the linked prescription
-    const rxRows2 = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT patient_id, cancer_profile_id, modality, total_dose_gy, planned_fractions FROM plugin_oncology.radiation_prescriptions WHERE id = $1::uuid AND tenant_id = $2::uuid`,
-      data.prescriptionId, this.getTenantId(),
-    );
-    if (rxRows2.length) {
-      const rx = rxRows2[0];
-      const doseLabel = r.delivered_total_dose_gy != null ? `${r.delivered_total_dose_gy} Gy` : rx.total_dose_gy != null ? `${rx.total_dose_gy} Gy` : '';
-      const fxLabel = r.delivered_fractions != null ? `${r.delivered_fractions} fx` : rx.planned_fractions != null ? `${rx.planned_fractions} fx` : '';
+    const r = await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRawUnsafe<any[]>(
+        `INSERT INTO plugin_oncology.radiation_completion_summaries (
+          id, tenant_id, prescription_id, completion_date,
+          planned_total_dose_gy, delivered_total_dose_gy,
+          planned_fractions, delivered_fractions,
+          interruptions, interruption_notes, early_completion_reason,
+          acute_toxicity_summary, response_assessment_plan, followup_plan,
+          completed_by, created_at, updated_at
+        ) VALUES (
+          gen_random_uuid(), $1::uuid, $2::uuid, $3::date,
+          $4::numeric, $5::numeric,
+          $6, $7,
+          $8, $9, $10,
+          $11, $12, $13,
+          $14::uuid, NOW(), NOW()
+        ) ON CONFLICT (prescription_id) DO UPDATE SET
+          completion_date          = EXCLUDED.completion_date,
+          planned_total_dose_gy    = EXCLUDED.planned_total_dose_gy,
+          delivered_total_dose_gy  = EXCLUDED.delivered_total_dose_gy,
+          planned_fractions        = EXCLUDED.planned_fractions,
+          delivered_fractions      = EXCLUDED.delivered_fractions,
+          interruptions            = EXCLUDED.interruptions,
+          interruption_notes       = EXCLUDED.interruption_notes,
+          early_completion_reason  = EXCLUDED.early_completion_reason,
+          acute_toxicity_summary   = EXCLUDED.acute_toxicity_summary,
+          response_assessment_plan = EXCLUDED.response_assessment_plan,
+          followup_plan            = EXCLUDED.followup_plan,
+          completed_by             = EXCLUDED.completed_by,
+          updated_at               = NOW()
+        RETURNING *`,
+        tenantId,
+        rx.id,
+        isoDay(data.completionDate) || isoDay(counts[0].last_delivered) || isoDay(new Date()),
+        total,
+        dose,
+        planned,
+        delivered,
+        data.interruptions === true || counts[0].missed > 0,
+        data.interruptionNotes || null,
+        earlyReason,
+        data.acuteToxicitySummary || null,
+        data.responseAssessmentPlan || null,
+        data.followupPlan || null,
+        userId,
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE plugin_oncology.radiation_prescriptions SET status = 'COMPLETED', updated_at = NOW()
+         WHERE id = $1::uuid AND tenant_id = $2::uuid`,
+        rx.id, tenantId,
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE plugin_oncology.radiation_fractions f SET status = 'CANCELLED', interruption_reason = COALESCE($3, interruption_reason), updated_at = NOW()
+         FROM plugin_oncology.radiation_treatment_plans tp
+         WHERE tp.id = f.treatment_plan_id AND tp.prescription_id = $1::uuid AND f.tenant_id = $2::uuid AND f.status IN ('SCHEDULED','RESCHEDULED')`,
+        rx.id, tenantId, earlyReason,
+      );
+      return rows[0];
+    });
+
+    const event = {
+      title: `Radiation Completed: ${dose} Gy / ${delivered} fx delivered`,
+      metadata: {
+        deliveredTotalDoseGy: dose, deliveredFractions: delivered, plannedTotalDoseGy: total, plannedFractions: planned,
+        interruptions: r.interruptions, earlyCompletionReason: earlyReason,
+      },
+    };
+    if (rx.status === 'COMPLETED') {
+      await this.amendTimelineEvent({ sourceId: rx.id, eventType: 'radiation_completed', eventDate: r.completion_date, ...event });
+    } else {
       await this.logTimelineEvent({
         patientId: rx.patient_id,
         cancerDiagnosisId: rx.cancer_profile_id ?? null,
         eventType: 'radiation_completed',
         eventDate: r.completion_date ?? r.created_at,
-        title: `Radiation Completed: ${[doseLabel, fxLabel ? `${fxLabel} delivered` : ''].filter(Boolean).join(' / ')}` || 'Radiation Completed',
+        ...event,
         sourceEntity: 'radiation_prescription',
-        sourceId: r.prescription_id,
-        metadata: {
-          deliveredTotalDoseGy: r.delivered_total_dose_gy,
-          deliveredFractions: r.delivered_fractions,
-          plannedTotalDoseGy: r.planned_total_dose_gy,
-          plannedFractions: r.planned_fractions,
-          interruptions: r.interruptions,
-        },
+        sourceId: rx.id,
         severity: 'milestone',
       });
     }
@@ -3687,6 +4230,12 @@ export class OncologyService {
   // Cancer Timeline
   // ============================================================
 
+  /**
+   * Timeline events, oldest first. Chemo and radiation events carry their course's
+   * current state (`metadata.course`), looked up now rather than stored, so the
+   * screen can group by course and tell a finished cycle from a started one.
+   * A date-only `toDate` includes that whole day.
+   */
   async listTimeline(
     patientId: string,
     filters: { eventType?: string; fromDate?: string; toDate?: string; cancerDiagnosisId?: string } = {},
@@ -3695,28 +4244,95 @@ export class OncologyService {
     let query = `SELECT * FROM plugin_oncology.cancer_timeline_events
       WHERE tenant_id = $1::uuid AND patient_id = $2::uuid`;
     const params: unknown[] = [tenantId, patientId];
-    let idx = 3;
+    const add = (sql: string, v: unknown) => { params.push(v); query += ` AND ${sql.replace('?', `$${params.length}`)}`; };
+    for (const d of [filters.fromDate, filters.toDate]) {
+      if (d && Number.isNaN(Date.parse(d))) throw new BadRequestException(`'${d}' is not a date`);
+    }
 
-    if (filters.cancerDiagnosisId) {
-      query += ` AND cancer_diagnosis_id = $${idx++}::uuid`;
-      params.push(filters.cancerDiagnosisId);
-    }
-    if (filters.eventType) {
-      query += ` AND event_type = $${idx++}`;
-      params.push(filters.eventType);
-    }
-    if (filters.fromDate) {
-      query += ` AND event_date >= $${idx++}::timestamptz`;
-      params.push(filters.fromDate);
-    }
+    if (filters.cancerDiagnosisId) add('cancer_diagnosis_id = ?::uuid', filters.cancerDiagnosisId);
+    if (filters.eventType) add('event_type = ?', filters.eventType);
+    if (filters.fromDate) add('event_date >= ?::timestamptz', filters.fromDate);
     if (filters.toDate) {
-      query += ` AND event_date <= $${idx++}::timestamptz`;
-      params.push(filters.toDate);
+      if (isIsoDate(filters.toDate)) add('event_date < ?::timestamptz', shiftDate(filters.toDate, 1));
+      else add('event_date < ?::timestamptz', filters.toDate);
     }
 
     query += ` ORDER BY event_date ASC, created_at ASC`;
     const rows = await this.prisma.$queryRawUnsafe<any[]>(query, ...params);
-    return { data: rows };
+    const [chemo, radiation] = await Promise.all([
+      this.chemoCourses(tenantId, [...new Set(rows.filter((r) => r.source_entity === 'chemo_order' && r.source_id).map((r) => r.source_id))]),
+      this.radiationCourses(tenantId, [...new Set(rows.filter((r) => r.source_entity === 'radiation_prescription' && r.source_id).map((r) => r.source_id))]),
+    ]);
+    return {
+      data: rows.map((r) => {
+        const course = chemo.get(r.source_id) ?? radiation.get(r.source_id);
+        return course ? { ...r, metadata: { ...(r.metadata ?? {}), course } } : r;
+      }),
+    };
+  }
+
+  private async chemoCourses(tenantId: string, orderIds: string[]): Promise<Map<string, Record<string, unknown>>> {
+    if (!orderIds.length) return new Map();
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT co.id, co.status, co.cycle_number, co.day_number, co.treatment_plan_id, co.protocol_id,
+              COALESCE(tp.protocol_snapshot->>'name', cp.name) AS protocol,
+              cp.phases, cp.regimen, cp.total_cycles, cp.cycle_duration_days,
+              (SELECT COUNT(*)::int FROM plugin_oncology.treatment_cycles c WHERE c.treatment_plan_id = co.treatment_plan_id) AS plan_cycles,
+              (SELECT array_agg(d.cycle_day ORDER BY d.cycle_day) FROM plugin_oncology.treatment_days d
+                WHERE d.treatment_plan_id = co.treatment_plan_id AND d.cycle_number = co.cycle_number AND d.status NOT IN ('skipped','cancelled')) AS plan_days,
+              pc.completed AS plan_completed_cycles
+       FROM plugin_oncology.chemo_orders co
+       JOIN plugin_oncology.chemo_protocols cp ON cp.id = co.protocol_id
+       LEFT JOIN plugin_oncology.treatment_plans tp ON tp.id = co.treatment_plan_id
+       LEFT JOIN (
+         SELECT treatment_plan_id, COUNT(*) FILTER (WHERE done)::int AS completed
+         FROM (SELECT treatment_plan_id, cycle_number, bool_and(status = 'given') AS done
+               FROM plugin_oncology.treatment_days
+               WHERE tenant_id = $1::uuid AND status NOT IN ('skipped','cancelled')
+                 AND treatment_plan_id IN (SELECT treatment_plan_id FROM plugin_oncology.chemo_orders WHERE id = ANY($2::uuid[]))
+               GROUP BY 1, 2) cycles
+         GROUP BY 1
+       ) pc ON pc.treatment_plan_id = co.treatment_plan_id
+       WHERE co.tenant_id = $1::uuid AND co.id = ANY($2::uuid[])`,
+      tenantId, orderIds,
+    );
+    return new Map(rows.map((r) => {
+      let days: number[] | null = r.plan_days ?? null;
+      let total = r.plan_cycles || null;
+      if (!r.treatment_plan_id) {
+        const { phases } = normalizeProtocolRow({ phases: r.phases, regimen: r.regimen, total_cycles: r.total_cycles, cycle_duration_days: r.cycle_duration_days });
+        const at = locateCycle(phases, r.cycle_number);
+        days = at ? treatmentDaysOfCycle(phases[at.phaseIndex]!, at.phaseCycle) : null;
+        total = r.total_cycles;
+      }
+      return [r.id, {
+        treatmentPlanId: r.treatment_plan_id, protocolId: r.protocol_id, protocol: r.protocol, orderStatus: r.status,
+        cycleNumber: r.cycle_number, dayNumber: r.day_number, cycleTreatmentDays: days, totalCycles: total,
+        // From the schedule; absent on orders written by hand, where the events are counted instead
+        ...(r.plan_completed_cycles !== null ? { completedCycles: r.plan_completed_cycles } : {}),
+      }];
+    }));
+  }
+
+  private async radiationCourses(tenantId: string, prescriptionIds: string[]): Promise<Map<string, Record<string, unknown>>> {
+    if (!prescriptionIds.length) return new Map();
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT rp.id, rp.status, rp.modality, rp.technique, rp.total_dose_gy, rp.planned_fractions, s.icdo_site_name AS site,
+              COUNT(f.id) FILTER (WHERE f.status = 'DELIVERED')::int AS delivered,
+              COALESCE(SUM(f.delivered_dose_gy) FILTER (WHERE f.status = 'DELIVERED'), 0) AS dose
+       FROM plugin_oncology.radiation_prescriptions rp
+       LEFT JOIN plugin_oncology.oncology_primary_site_master s ON s.id = rp.treatment_site_id AND s.tenant_id = rp.tenant_id
+       LEFT JOIN plugin_oncology.radiation_treatment_plans tp ON tp.prescription_id = rp.id
+       LEFT JOIN plugin_oncology.radiation_fractions f ON f.treatment_plan_id = tp.id
+       WHERE rp.tenant_id = $1::uuid AND rp.id = ANY($2::uuid[])
+       GROUP BY rp.id, s.icdo_site_name`,
+      tenantId, prescriptionIds,
+    );
+    return new Map(rows.map((r) => [r.id, {
+      prescriptionStatus: r.status, modality: r.modality, technique: r.technique, site: r.site,
+      totalDoseGy: num(r.total_dose_gy), plannedFractions: r.planned_fractions,
+      deliveredFractions: r.delivered, deliveredDoseGy: num(r.dose),
+    }]));
   }
 
   // Manual timeline entries can only claim categories that don't have a

@@ -191,9 +191,9 @@ INSERT INTO plugin_oncology.tumor_staging (
   notes, created_at, updated_at
 ) VALUES
 (uuid_from_text('staging-mariam-clinical'),'11111111-1111-1111-1111-111111111111',uuid_from_text('diagnosis-mariam'),uuid_from_text('patient-mariam-al-nuaimi'),uuid_from_text('encounter-mariam-04'),'6d2df89a-3f81-5338-b197-373d347031db',
- 'AJCC','8th','clinical','IIA','cT2','cN0','cM0','Right breast','G2','Invasive ductal carcinoma','2023-01-28','active','Clinical staging from breast MRI prior to surgery.',NOW(),NOW()),
+ 'AJCC TNM','8th','clinical','IIA','2','0','0','Right breast','G2','Invasive ductal carcinoma','2023-01-28','active','Clinical staging from breast MRI prior to surgery.',NOW(),NOW()),
 (uuid_from_text('staging-mariam-pathologic'),'11111111-1111-1111-1111-111111111111',uuid_from_text('diagnosis-mariam'),uuid_from_text('patient-mariam-al-nuaimi'),uuid_from_text('encounter-mariam-08'),'e761d1dc-1d77-5499-bd12-b077276934a7',
- 'AJCC','8th','pathologic','IIA','pT2','pN0','pM0','Right breast','G2','Invasive ductal carcinoma','2023-03-15','active','Pathologic staging after lumpectomy and sentinel node biopsy: 0 of 3 nodes positive.',NOW(),NOW());
+ 'AJCC TNM','8th','pathological','IIA','2','0','0','Right breast','G2','Invasive ductal carcinoma','2023-03-15','active','Pathologic staging after lumpectomy and sentinel node biopsy: 0 of 3 nodes positive.',NOW(),NOW());
 
 INSERT INTO plugin_oncology.tumor_board_cases (
   id, tenant_id, patient_id, cancer_diagnosis_id, staging_id, meeting_date,
@@ -584,7 +584,7 @@ VALUES
    'cancer_diagnosis', uuid_from_text('diagnosis-mariam'), jsonb_build_object('cancerType','Breast','primarySite','Right breast','clinicalStatus','active','metastaticStatus','none'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'staging', TIMESTAMPTZ '2023-01-28 12:00+00',
    'Clinical staging — cT2 N0 M0 (Stage IIA)', 'AJCC 8th ed. clinical stage IIA based on breast MRI.',
-   'tumor_staging', uuid_from_text('staging-mariam-clinical'), jsonb_build_object('stagingSystem','AJCC8','stageGroup','IIA','tCategory','cT2','nCategory','N0','mCategory','M0'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
+   'tumor_staging', uuid_from_text('staging-mariam-clinical'), jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','IIA','tCategory','2','nCategory','0','mCategory','0'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'tumor_board', TIMESTAMPTZ '2023-02-05 14:00+00',
    'Tumor board — curative intent', 'MDT recommendation: breast-conserving surgery + SLNB, adjuvant AC-T, then whole-breast radiation and endocrine therapy.',
    'tumor_board_case', uuid_from_text('tumor-board-mariam'), jsonb_build_object('treatmentIntent','curative'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
@@ -596,7 +596,7 @@ VALUES
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'custom', TIMESTAMPTZ '2023-03-01 11:30+00',
    'Lumpectomy with SLNB — OT report signed', 'R0 resection. Pathology pT2 N0 (0/3 nodes) M0, margins clear.', 'manual', uuid_from_text('ot-report-mariam'), jsonb_build_object('category','surgery'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'staging', TIMESTAMPTZ '2023-03-15 10:15+00',
-   'Pathologic staging — pT2 N0 M0 (Stage IIA)', 'Post-operative AJCC 8th ed. pathologic stage IIA.', 'tumor_staging', uuid_from_text('staging-mariam-pathologic'), jsonb_build_object('stagingSystem','AJCC8','stageGroup','IIA','tCategory','pT2','nCategory','N0','mCategory','M0'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
+   'Pathologic staging — pT2 N0 M0 (Stage IIA)', 'Post-operative AJCC 8th ed. pathologic stage IIA.', 'tumor_staging', uuid_from_text('staging-mariam-pathologic'), jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','IIA','tCategory','2','nCategory','0','mCategory','0'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'radiation_prescribed', TIMESTAMPTZ '2023-08-10 09:30+00',
    'Adjuvant radiation prescribed', '40.05 Gy in 15 fractions to right breast/chest wall, IMRT technique.', 'radiation_prescription', uuid_from_text('radiation-prescription-mariam'), jsonb_build_object('totalDoseGy',40.05,'plannedFractions',15,'technique','IMRT'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-mariam-al-nuaimi'), uuid_from_text('diagnosis-mariam'), 'radiation_started', TIMESTAMPTZ '2023-08-24 08:00+00',

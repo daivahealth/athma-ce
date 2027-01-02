@@ -1,3 +1,5 @@
+import type { SchedulePattern } from '../lib/fraction-schedule';
+
 export type TreatmentIntent = 'curative' | 'adjuvant' | 'neoadjuvant' | 'palliative' | 'surveillance' | 'supportive';
 export type OncologySubspecialty = 'medical_oncology' | 'surgical_oncology' | 'radiation_oncology' | 'hemato_oncology' | 'gynec_oncology';
 export type TreatmentModality = 'surgery' | 'chemotherapy' | 'radiation' | 'immunotherapy' | 'hormonal' | 'targeted' | 'palliative' | 'surveillance';
@@ -120,6 +122,8 @@ export interface TumorStaging {
   t_category?: string;
   n_category?: string;
   m_category?: string;
+  /** Why the stage was recorded although it contradicts T/N/M. */
+  stage_override_reason?: string | null;
   body_site?: string;
   grade?: string;
   histology?: string;
@@ -171,6 +175,7 @@ export interface TumorBoardCase {
   review_outcome?: string;
   follow_up_actions: unknown[];
   status: 'scheduled' | 'in_review' | 'completed' | 'deferred';
+  status_history?: StatusChange[];
   created_at: string;
   updated_at: string;
   cancer_type?: string;
@@ -191,6 +196,15 @@ export interface TumorBoardCase {
   patient_gender?: string;
   patient_phone_number?: string;
   patientDisplay?: OncologyPatientDisplay;
+}
+
+/** One recorded status change, with its reason. */
+export interface StatusChange {
+  from: string | null;
+  to: string;
+  reason: string | null;
+  by: string | null;
+  at: string;
 }
 
 export interface TumorBoardAttendee {
@@ -235,6 +249,7 @@ export interface OncologyCarePlan {
   milestones: Array<{ name: string; targetDate: string; status: string; completedDate?: string; notes?: string }>;
   follow_up_schedule: Array<{ intervalWeeks: number; type: string; notes?: string }>;
   status: CarePlanStatus;
+  status_history?: StatusChange[];
   start_date?: string;
   end_date?: string;
   created_by: string;
@@ -273,6 +288,8 @@ export interface HydrationOrder {
 
 export interface DrugPreparationDetail {
   drug: string;
+  /** The order line this belongs to; tells apart a drug given twice on one day. */
+  sequence?: number;
   preparedBy: string;
   preparedAt: string;
   lotNumber?: string;
@@ -304,10 +321,20 @@ export interface AdverseReaction {
 
 export interface AdministrationDetail {
   drug: string;
-  startedAt: string;
+  /** The order line this belongs to; tells apart a drug given twice on one day. */
+  sequence?: number;
+  startedAt?: string;
   completedAt?: string;
   ratePerHour?: number;
   accessSite?: string;
+  plannedDose?: number | null;
+  doseUnit?: string | null;
+  /** Dose actually given. */
+  actualDose?: number;
+  /** Interruptions; the last one is open while it has no `resumedAt`. */
+  pauses?: Array<{ pausedAt: string; resumedAt?: string; reason: string }>;
+  stoppedAt?: string;
+  stopReason?: string;
 }
 
 export interface RegimenItem {
@@ -316,9 +343,11 @@ export interface RegimenItem {
   unit: string;
   route: string;
   day: number | number[];
-  doseFormula: 'bsa' | 'weight' | 'fixed';
+  doseFormula: 'bsa' | 'weight' | 'fixed' | 'auc';
   infusionDurationMin?: number;
   diluent?: string;
+  maxDose?: number;
+  dosesPerDay?: number;
 }
 
 // ── Phase-based regimen (protocol schema v2) ────────────────────────────────
@@ -354,8 +383,10 @@ export interface ProtocolPhaseDrug {
   doseFormula: 'bsa' | 'weight' | 'fixed' | 'auc';
   infusionDurationMin?: number;
   diluent?: string;
-  /** Absolute cap per administration in mg (e.g. vincristine 2 mg). */
+  /** Absolute cap per administration, in the unit given (e.g. vincristine 2 mg). */
   maxDose?: number;
+  /** Administrations on each treatment day (2 = twice daily); the dose is per administration. */
+  dosesPerDay?: number;
   doseLevels?: ProtocolDoseLevel[];
   overrides?: ProtocolDrugOverride[];
 }
@@ -410,6 +441,12 @@ export interface ChemoOrder {
   protocol_dose_formula?: string;
   protocol_lab_prerequisites?: LabPrerequisite[];
   protocol_hydration?: HydrationOrder[];
+  /** What this cycle and day gives, with the calculated doses. */
+  items?: TreatmentItem[];
+  /** True when an older order had no stored doses and they were worked out on load. */
+  items_recalculated?: boolean;
+  items_error?: string;
+  treatment_plan_id?: string | null;
   cancer_diagnosis_id?: string;
   oncology_care_plan_id?: string;
   cancer_type?: string;
@@ -456,6 +493,8 @@ export interface DoseAdjustment {
   drug: string;
   adjustmentPercent: number;
   reason: string;
+  /** 'dose_level' rows come from the treatment schedule and are already in the doses. */
+  source?: 'dose_level';
 }
 
 export interface PreChemoChecklist {
@@ -539,11 +578,13 @@ export interface RadiationPrescription {
   id: string;
   tenant_id: string;
   patient_id: string;
-  encounter_id: string;
+  encounter_id?: string | null;
   cancer_profile_id?: string;
   prescription_number?: string;
   treatment_intent?: string;
   treatment_site_id?: string;
+  treatment_site_name?: string | null;
+  schedule_pattern?: SchedulePattern;
   laterality?: string;
   modality?: string;
   technique?: string;
@@ -637,6 +678,7 @@ export interface RadiationFraction {
   radiation_therapist_id?: string;
   status: FractionStatus;
   interruption_reason?: string;
+  dose_variance_reason?: string | null;
   verification_completed: boolean;
   created_at: string;
   updated_at: string;
@@ -698,6 +740,7 @@ export interface RadiationCompletionSummary {
   delivered_fractions?: number;
   interruptions: boolean;
   interruption_notes?: string;
+  early_completion_reason?: string | null;
   acute_toxicity_summary?: string;
   response_assessment_plan?: string;
   followup_plan?: string;
@@ -727,6 +770,12 @@ export interface TreatmentItem {
   levelDose?: number;
   calculatedDose?: number | null;
   calculatedUnit?: string;
+  /** How the dose was worked out, e.g. "75 mg/m² × 1.8 m² = 135 mg". */
+  calculation?: string;
+  dosesPerDay?: number;
+  dailyDose?: number | null;
+  adjustmentPercent?: number;
+  adjustmentReason?: string;
   route?: string;
   infusionDurationMin?: number;
   diluent?: string;
@@ -758,6 +807,8 @@ export interface TreatmentDay {
   items: TreatmentItem[];
   chemo_order_id?: string | null;
   order_status?: string | null;
+  /** Why the day was held, skipped or cancelled. */
+  status_reason?: string | null;
   notes?: string | null;
 }
 

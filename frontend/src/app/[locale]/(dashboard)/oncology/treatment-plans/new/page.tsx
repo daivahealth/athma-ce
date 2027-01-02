@@ -15,6 +15,7 @@ import { FIELD_CONTROL, FormActions, FormField, FormSection } from '@/components
 import {
   PICKER_LIMIT, useCreateTreatmentPlan, useOncologyCarePlan, useOncologyCarePlans, useProtocol, useProtocols, useTreatmentPlans,
 } from '@/plugins/oncology/hooks/use-oncology';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { SchedulePreview } from '@/plugins/oncology/components/protocol-builder/SchedulePreview';
 import { getProtocolPhases, totalCycles } from '@/plugins/oncology/lib/protocol-phases';
 import { todayIso } from '@/plugins/oncology/lib/treatment-day';
@@ -60,22 +61,26 @@ export default function NewTreatmentPlanPage() {
   const w = parseFloat(weight);
   const bsa = h > 0 && w > 0 ? mosteller(h, w) : null;
   const needsCrcl = phases.some((ph) => ph.drugs.some((d) => d.doseFormula === 'auc'));
-  const valid = carePlanId && protocolId && /^\d{4}-\d{2}-\d{2}$/.test(startDate) && bsa && (!needsCrcl || parseFloat(crcl) > 0);
+  // The care plan may ask for fewer cycles than the protocol defines
+  const modality = chemoModality(carePlan);
+  const protocolCycles = totalCycles(phases);
+  const plannedCycles = Math.min(
+    (modality?.protocolId === protocolId && Number(modality?.plannedCycles ?? carePlan?.planned_cycles)) || protocolCycles, protocolCycles,
+  );
+  const notActive = !!carePlan && carePlan.status !== 'active';
+  const valid = carePlanId && !notActive && !existingActive.length && protocolId && /^\d{4}-\d{2}-\d{2}$/.test(startDate) && bsa && (!needsCrcl || parseFloat(crcl) > 0);
 
-  const submit = async () => {
+  const submit = () => {
     if (!valid) return;
-    const plan = await create.mutateAsync({
+    create.mutate({
       oncologyCarePlanId: carePlanId,
       protocolId,
       startDate,
       heightCm: h,
       weightKg: w,
       creatinineClearance: parseFloat(crcl) || undefined,
-    });
-    router.push(`/${params.locale}/oncology/treatment-plans/${plan.id}`);
+    }, { onSuccess: (plan) => router.push(`/${params.locale}/oncology/treatment-plans/${plan.id}`) });
   };
-
-  const errorText = (create.error as { response?: { data?: { message?: string } } } | null)?.response?.data?.message;
 
   return (
     <div className="space-y-6 page-transition">
@@ -126,6 +131,11 @@ export default function NewTreatmentPlanPage() {
             )}
           </FormField>
         </div>
+        {notActive && (
+          <p role="alert" className="text-sm text-destructive">
+            This care plan is {carePlan.status.replace(/_/g, ' ')}. A schedule can only be started from an active care plan.
+          </p>
+        )}
         {existingActive.length > 0 && (
           <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning">
             This care plan already has an active schedule —{' '}
@@ -158,11 +168,14 @@ export default function NewTreatmentPlanPage() {
 
       {phases.length > 0 && (
         <FormSection icon={CalendarRange} title="Schedule Preview" description="The dated cycles this schedule will generate">
-          <SchedulePreview phases={phases} startDate={startDate} />
+          {plannedCycles < protocolCycles && (
+            <p className="text-sm">The care plan asks for {plannedCycles} of the protocol&apos;s {protocolCycles} cycles.</p>
+          )}
+          <SchedulePreview phases={phases} startDate={startDate} maxCycles={plannedCycles} />
         </FormSection>
       )}
 
-      {errorText && <p role="alert" className="text-sm font-medium text-destructive">{errorText}</p>}
+      <FormError error={create.error} fallback="The schedule could not be generated. Try again." />
       <FormActions onCancel={() => router.back()} busy={create.isPending}>
         <Button onClick={submit} disabled={!valid || create.isPending} className="gap-2">
           <Save className="h-4 w-4" />

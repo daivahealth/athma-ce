@@ -43,6 +43,7 @@ import {
   daysSinceDiagnosis,
   timelineAnchorId,
 } from '@/plugins/oncology/lib/timeline-journey';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { TimelineJourney } from '@/plugins/oncology/components/TimelineJourney';
 import { TimelineEventCard } from '@/plugins/oncology/components/TimelineEventCard';
 import { TimelineGroupCard } from '@/plugins/oncology/components/TimelineGroupCard';
@@ -252,9 +253,9 @@ export default function CancerTimelinePage() {
     highlightTimer.current = setTimeout(() => setHighlighted(null), 1800);
   };
 
-  const handleAddEvent = async () => {
+  const handleAddEvent = () => {
     if (!newTitle.trim() || !newDate) return;
-    await createEvent.mutateAsync({
+    createEvent.mutate({
       patientId,
       cancerDiagnosisId: newDiagnosisId || undefined,
       eventDate: newDate,
@@ -262,14 +263,17 @@ export default function CancerTimelinePage() {
       description: newDescription.trim() || undefined,
       category: newCategory !== 'custom' ? newCategory : undefined,
       severity: newIsMilestone ? 'milestone' : undefined,
+    }, {
+      onSuccess: () => {
+        setShowAddDialog(false);
+        setNewTitle('');
+        setNewDate('');
+        setNewDescription('');
+        setNewDiagnosisId('');
+        setNewCategory('custom');
+        setNewIsMilestone(false);
+      },
     });
-    setShowAddDialog(false);
-    setNewTitle('');
-    setNewDate('');
-    setNewDescription('');
-    setNewDiagnosisId('');
-    setNewCategory('custom');
-    setNewIsMilestone(false);
   };
 
   const renderNode = (node: TimelineNode) => {
@@ -746,6 +750,7 @@ export default function CancerTimelinePage() {
               </Label>
             </div>
           </div>
+          <FormError error={createEvent.error} fallback="The event could not be added. Try again." />
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowAddDialog(false)}>
               Cancel

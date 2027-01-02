@@ -22,13 +22,21 @@ import {
   useApproveRadiationPlan,
   useRadiationFractions,
   useBulkCreateFractions,
-  useDeliverFraction,
-  useUpdateRadiationFraction,
+  useUpdateRadiationPlan,
+  useUpdateRadiationPrescription,
   useOnTreatmentReviews,
   useCreateOnTreatmentReview,
   useCompletionSummary,
   useCreateCompletionSummary,
 } from '@/plugins/oncology/hooks/use-oncology';
+import { Textarea } from '@/components/ui/textarea';
+import { DeliverFractionDialog, MissFractionDialog, MoveFractionDialog } from '@/plugins/oncology/components/FractionDialogs';
+import { FractionPreview, FractionScheduleFields } from '@/plugins/oncology/components/FractionScheduleFields';
+import { ReasonDialog } from '@/plugins/oncology/components/ReasonDialog';
+import { FormError } from '@/plugins/oncology/components/shared';
+import { fromLocalInput } from '@/plugins/oncology/lib/datetime-local';
+import { DEFAULT_PATTERN, doseTolerance, type SchedulePattern } from '@/plugins/oncology/lib/fraction-schedule';
+import { formatDate, formatDayMonthYear } from '@/plugins/oncology/lib/treatment-day';
 import type {
   RadiationTreatmentPlan, RadiationFraction,
 } from '@/plugins/oncology/types';
@@ -71,6 +79,8 @@ export default function RadiationPrescriptionDetailPage() {
   const { data: rx, isLoading } = useRadiationPrescription(id);
   const approvePrescription = useApproveRadiationPrescription();
   const activatePrescription = useActivateRadiationPrescription();
+  const updatePrescription = useUpdateRadiationPrescription();
+  const [cancelling, setCancelling] = useState(false);
 
   // Section open/close state
   const [simOpen, setSimOpen] = useState(true);
@@ -94,10 +104,10 @@ export default function RadiationPrescriptionDetailPage() {
   const simulations = simData?.data ?? [];
   const createSimulation = useCreateRadiationSimulation();
 
-  const handleCreateSimulation = async () => {
-    await createSimulation.mutateAsync({
+  const handleCreateSimulation = () => {
+    createSimulation.mutate({
       prescriptionId: id,
-      simulationDate: simDate || undefined,
+      simulationDate: fromLocalInput(simDate),
       patientPosition: patientPosition || undefined,
       immobilizationDevice: immobilizationDevice || undefined,
       contrastUsed,
@@ -105,11 +115,14 @@ export default function RadiationPrescriptionDetailPage() {
       setupReference: setupReference || undefined,
       tattooMarkingDone,
       simulationNotes: simNotes || undefined,
+    }, {
+      onSuccess: () => {
+        setShowSimForm(false);
+        setSimDate(''); setPatientPosition(''); setImmobilizationDevice('');
+        setContrastUsed(false); setScanRegion(''); setSetupReference('');
+        setTattooMarkingDone(false); setSimNotes('');
+      },
     });
-    setShowSimForm(false);
-    setSimDate(''); setPatientPosition(''); setImmobilizationDevice('');
-    setContrastUsed(false); setScanRegion(''); setSetupReference('');
-    setTattooMarkingDone(false); setSimNotes('');
   };
 
   // ── Treatment Plan ──────────────────────────────────────────
@@ -123,58 +136,50 @@ export default function RadiationPrescriptionDetailPage() {
   const plans: RadiationTreatmentPlan[] = plansData?.data ?? [];
   const createPlan = useCreateRadiationPlan();
   const approvePlan = useApproveRadiationPlan();
+  const updateRadiationPlan = useUpdateRadiationPlan();
 
-  const handleCreatePlan = async () => {
-    await createPlan.mutateAsync({
+  const handleCreatePlan = () => {
+    createPlan.mutate({
       prescriptionId: id,
       simulationId: selectedSimId || undefined,
       planningSystem: planningSystem || undefined,
       treatmentMachine: planMachine || undefined,
       planNotes: planNotes || undefined,
+    }, {
+      onSuccess: () => {
+        setShowPlanForm(false);
+        setPlanningSystem(''); setPlanMachine(''); setPlanNotes(''); setSelectedSimId('');
+      },
     });
-    setShowPlanForm(false);
-    setPlanningSystem(''); setPlanMachine(''); setPlanNotes(''); setSelectedSimId('');
   };
 
   // ── Fractions ────────────────────────────────────────────────
   const [activePlanId, setActivePlanId] = useState('');
   const [showBulkForm, setShowBulkForm] = useState(false);
-  const [fractionCount, setFractionCount] = useState('');
-  const [fractionDose, setFractionDose] = useState('');
+  const [fractionPattern, setFractionPattern] = useState<SchedulePattern | null>(null);
   const [fractionStart, setFractionStart] = useState('');
   const [fractionMachine, setFractionMachine] = useState('');
 
-  const planIdForFractions = activePlanId || plans[0]?.id || '';
+  const planIdForFractions = activePlanId || (plans.find((p) => p.planning_status === 'APPROVED') ?? plans[0])?.id || '';
   const { data: fractionsData } = useRadiationFractions(planIdForFractions);
   const fractions: RadiationFraction[] = fractionsData?.data ?? [];
   const bulkCreate = useBulkCreateFractions();
-  const deliverFraction = useDeliverFraction();
-  const updateFraction = useUpdateRadiationFraction();
+  const [delivering, setDelivering] = useState<RadiationFraction | null>(null);
+  const [missing, setMissing] = useState<RadiationFraction | null>(null);
+  const [moving, setMoving] = useState<RadiationFraction | null>(null);
 
-  const handleBulkCreate = async () => {
-    await bulkCreate.mutateAsync({
-      planId: planIdForFractions,
-      data: {
-        fractionCount: parseInt(fractionCount, 10),
-        dosePerFractionGy: fractionDose ? parseFloat(fractionDose) : undefined,
-        startDate: fractionStart || undefined,
-        treatmentMachine: fractionMachine || undefined,
-      },
-    });
-    setShowBulkForm(false);
-    setFractionCount(''); setFractionDose(''); setFractionStart(''); setFractionMachine('');
+  const openBulkForm = () => {
+    setFractionStart(rx?.planned_start_date?.slice(0, 10) ?? '');
+    setFractionPattern(rx?.schedule_pattern ?? DEFAULT_PATTERN);
+    setFractionMachine(plans.find((p) => p.id === planIdForFractions)?.treatment_machine ?? '');
+    setShowBulkForm(true);
   };
 
-  const handleDeliver = async (f: RadiationFraction) => {
-    const dose = window.prompt(`Delivered dose for Fraction ${f.fraction_number} (Gy):`, String(f.planned_dose_gy ?? ''));
-    if (!dose) return;
-    await deliverFraction.mutateAsync({ id: f.id, data: { deliveredDoseGy: parseFloat(dose) } });
-  };
-
-  const handleMarkMissed = async (f: RadiationFraction) => {
-    const reason = window.prompt('Reason for missed fraction:') ?? '';
-    await updateFraction.mutateAsync({ id: f.id, data: { status: 'MISSED', interruptionReason: reason || undefined } });
-  };
+  // Count and dose come from the prescription
+  const handleBulkCreate = () => bulkCreate.mutate({
+    planId: planIdForFractions,
+    data: { startDate: fractionStart || undefined, schedulePattern: fractionPattern ?? undefined, treatmentMachine: fractionMachine || undefined },
+  }, { onSuccess: () => setShowBulkForm(false) });
 
   // ── On-Treatment Reviews ─────────────────────────────────────
   const [showReviewForm, setShowReviewForm] = useState(false);
@@ -190,27 +195,29 @@ export default function RadiationPrescriptionDetailPage() {
   const reviews = reviewsData?.data ?? [];
   const createReview = useCreateOnTreatmentReview();
 
-  const handleCreateReview = async () => {
-    await createReview.mutateAsync({
+  const handleCreateReview = () => {
+    createReview.mutate({
       prescriptionId: id,
-      reviewDate,
+      reviewDate: fromLocalInput(reviewDate),
       weekNumber: weekNumber ? parseInt(weekNumber, 10) : undefined,
       toxicityGrade: toxicityGrade || undefined,
       painScore: painScore ? parseInt(painScore, 10) : undefined,
       weightKg: weightKg ? parseFloat(weightKg) : undefined,
       treatmentBreakRequired: treatmentBreak,
       reviewNotes: reviewNotes || undefined,
+    }, {
+      onSuccess: () => {
+        setShowReviewForm(false);
+        setReviewDate(''); setWeekNumber(''); setToxicityGrade('');
+        setPainScore(''); setWeightKg(''); setTreatmentBreak(false); setReviewNotes('');
+      },
     });
-    setShowReviewForm(false);
-    setReviewDate(''); setWeekNumber(''); setToxicityGrade('');
-    setPainScore(''); setWeightKg(''); setTreatmentBreak(false); setReviewNotes('');
   };
 
   // ── Completion Summary ───────────────────────────────────────
   const [showCompletionForm, setShowCompletionForm] = useState(false);
   const [completionDate, setCompletionDate] = useState('');
-  const [deliveredTotalDose, setDeliveredTotalDose] = useState('');
-  const [deliveredFractionsCount, setDeliveredFractionsCount] = useState('');
+  const [earlyReason, setEarlyReason] = useState('');
   const [hasInterruptions, setHasInterruptions] = useState(false);
   const [interruptionNotes, setInterruptionNotes] = useState('');
   const [acuteToxicity, setAcuteToxicity] = useState('');
@@ -220,22 +227,17 @@ export default function RadiationPrescriptionDetailPage() {
   const { data: completion } = useCompletionSummary(id);
   const createCompletion = useCreateCompletionSummary();
 
-  const handleCreateCompletion = async () => {
-    await createCompletion.mutateAsync({
-      prescriptionId: id,
-      completionDate: completionDate || undefined,
-      plannedTotalDoseGy: rx?.total_dose_gy,
-      deliveredTotalDoseGy: deliveredTotalDose ? parseFloat(deliveredTotalDose) : undefined,
-      plannedFractions: rx?.planned_fractions,
-      deliveredFractions: deliveredFractionsCount ? parseInt(deliveredFractionsCount, 10) : undefined,
-      interruptions: hasInterruptions,
-      interruptionNotes: interruptionNotes || undefined,
-      acuteToxicitySummary: acuteToxicity || undefined,
-      responseAssessmentPlan: responseAssessment || undefined,
-      followupPlan: followupPlan || undefined,
-    });
-    setShowCompletionForm(false);
-  };
+  // Delivered fractions and dose are added up by the server
+  const handleCreateCompletion = () => createCompletion.mutate({
+    prescriptionId: id,
+    completionDate: completionDate || undefined,
+    interruptions: hasInterruptions,
+    interruptionNotes: interruptionNotes || undefined,
+    earlyCompletionReason: earlyReason.trim() || undefined,
+    acuteToxicitySummary: acuteToxicity || undefined,
+    responseAssessmentPlan: responseAssessment || undefined,
+    followupPlan: followupPlan || undefined,
+  }, { onSuccess: () => setShowCompletionForm(false) });
 
   if (isLoading) {
     return <div className="py-20 text-center text-muted-foreground">Loading prescription...</div>;
@@ -247,7 +249,19 @@ export default function RadiationPrescriptionDetailPage() {
   const canApprove = rx.status === 'DRAFT';
   const canActivate = rx.status === 'APPROVED';
   const canComplete = rx.status === 'ACTIVE' && !completion;
-  const deliveredCount = fractions.filter((f) => f.status === 'DELIVERED').length;
+  const delivered = fractions.filter((f) => f.status === 'DELIVERED');
+  const deliveredCount = delivered.length;
+  const deliveredDose = Math.round(delivered.reduce((sum, f) => sum + Number(f.delivered_dose_gy ?? 0), 0) * 100) / 100;
+  const plannedCount = rx.planned_fractions ?? fractions.length;
+  const scheduledCount = fractions.filter((f) => !['MISSED', 'CANCELLED'].includes(f.status)).length;
+  const endsEarly = deliveredCount < plannedCount || deliveredDose < Number(rx.total_dose_gy ?? 0) - doseTolerance(plannedCount || 1);
+  const open = !['COMPLETED', 'CANCELLED'].includes(rx.status);
+  /** What treatment still waits for; the server checks the same. */
+  const beforeStart = [
+    !simulations.some((x) => x.status === 'COMPLETED') && 'a completed simulation',
+    !plans.some((p) => p.planning_status === 'APPROVED') && 'an approved treatment plan',
+    scheduledCount < plannedCount && `all ${plannedCount} fractions scheduled`,
+  ].filter(Boolean);
 
   const patient = rx.patientDisplay;
   const age = patient?.dateOfBirth
@@ -288,8 +302,26 @@ export default function RadiationPrescriptionDetailPage() {
               Record Completion
             </Button>
           )}
+          {open && (
+            <Button variant="outline" className="text-destructive hover:text-destructive" onClick={() => setCancelling(true)}>Cancel Prescription</Button>
+          )}
         </div>
       </div>
+
+      <FormError error={approvePrescription.error ?? activatePrescription.error} fallback="The status could not be changed. Try again." />
+      {canApprove && <p className="text-sm text-muted-foreground">A clinician other than the prescriber must approve this prescription.</p>}
+      {canActivate && beforeStart.length > 0 && (
+        <p className="text-sm text-muted-foreground">Before treatment can start: {beforeStart.join(', ')}.</p>
+      )}
+      <ReasonDialog
+        open={cancelling} onClose={() => setCancelling(false)} title="Cancel this prescription" confirmLabel="Cancel Prescription" destructive
+        description="No more fractions can be delivered. This cannot be undone."
+        busy={updatePrescription.isPending} error={updatePrescription.error}
+        onConfirm={(statusReason) => updatePrescription.mutate({ id, data: { status: 'CANCELLED', statusReason } }, { onSuccess: () => setCancelling(false) })}
+      />
+      <DeliverFractionDialog fraction={delivering} onClose={() => setDelivering(null)} />
+      <MissFractionDialog fraction={missing} onClose={() => setMissing(null)} />
+      <MoveFractionDialog fraction={moving} onClose={() => setMoving(null)} />
 
       {/* Context banner — Patient + Cancer Diagnosis */}
       <div className="grid grid-cols-2 gap-4">
@@ -360,7 +392,7 @@ export default function RadiationPrescriptionDetailPage() {
               )}
               {rx.diagnosis_date && (
                 <span className="inline-flex items-center rounded-md bg-white/70 dark:bg-white/10 border border-rose-100 dark:border-rose-900/50 px-2 py-0.5 text-xs text-muted-foreground">
-                  Dx {new Date(rx.diagnosis_date).toLocaleDateString()}
+                  Dx {formatDayMonthYear(rx.diagnosis_date)}
                 </span>
               )}
               {rx.metastatic_status && rx.metastatic_status !== 'unknown' && (
@@ -407,8 +439,8 @@ export default function RadiationPrescriptionDetailPage() {
               <p className="font-medium">{rx.technique ?? '—'}</p>
             </div>
             <div>
-              <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Laterality</p>
-              <p className="font-medium">{rx.laterality ?? '—'}</p>
+              <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Treatment Site</p>
+              <p className="font-medium">{[rx.treatment_site_name ?? '—', rx.laterality?.toLowerCase()].filter(Boolean).join(', ')}</p>
             </div>
             <div>
               <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Total Dose</p>
@@ -422,7 +454,7 @@ export default function RadiationPrescriptionDetailPage() {
               <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Fractions</p>
               <p className="font-medium">
                 {fractions.length > 0
-                  ? `${deliveredCount} / ${rx.planned_fractions ?? fractions.length} delivered`
+                  ? `${deliveredCount} / ${plannedCount} delivered (${deliveredDose} Gy)`
                   : (rx.planned_fractions ?? '—')}
               </p>
             </div>
@@ -433,13 +465,13 @@ export default function RadiationPrescriptionDetailPage() {
             <div>
               <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Planned Start</p>
               <p className="font-medium">
-                {rx.planned_start_date ? new Date(rx.planned_start_date).toLocaleDateString() : '—'}
+                {rx.planned_start_date ? formatDayMonthYear(rx.planned_start_date) : '—'}
               </p>
             </div>
             <div>
               <p className="text-muted-foreground text-xs uppercase tracking-wide mb-1">Planned End</p>
               <p className="font-medium">
-                {rx.planned_end_date ? new Date(rx.planned_end_date).toLocaleDateString() : '—'}
+                {rx.planned_end_date ? formatDayMonthYear(rx.planned_end_date) : '—'}
               </p>
             </div>
           </div>
@@ -460,7 +492,7 @@ export default function RadiationPrescriptionDetailPage() {
             open={simOpen}
             onToggle={() => setSimOpen((v) => !v)}
             action={
-              !showSimForm && (
+              open && !showSimForm && (
                 <Button size="sm" variant="outline" onClick={() => setShowSimForm(true)}>
                   <Plus className="h-3 w-3 mr-1" />Add Simulation
                 </Button>
@@ -535,6 +567,7 @@ export default function RadiationPrescriptionDetailPage() {
                     value={simNotes} onChange={(e) => setSimNotes(e.target.value)}
                   />
                 </div>
+                <FormError error={createSimulation.error} />
                 <div className="flex gap-2">
                   <Button size="sm" onClick={handleCreateSimulation} disabled={createSimulation.isPending}>
                     {createSimulation.isPending ? 'Saving...' : 'Save Simulation'}
@@ -559,7 +592,7 @@ export default function RadiationPrescriptionDetailPage() {
             open={planOpen}
             onToggle={() => setPlanOpen((v) => !v)}
             action={
-              !showPlanForm && (
+              open && !showPlanForm && (
                 <Button size="sm" variant="outline" onClick={() => setShowPlanForm(true)}>
                   <Plus className="h-3 w-3 mr-1" />Add Plan
                 </Button>
@@ -580,7 +613,7 @@ export default function RadiationPrescriptionDetailPage() {
                   </span>
                   <div className="flex items-center gap-2">
                     <Badge variant="secondary" className="text-xs">{plan.planning_status ?? plan.status}</Badge>
-                    {plan.planning_status !== 'APPROVED' && (
+                    {open && plan.planning_status !== 'APPROVED' && (
                       <Button size="sm" variant="outline" className="h-7 text-xs"
                         onClick={() => approvePlan.mutate(plan.id)}
                         disabled={approvePlan.isPending}
@@ -595,8 +628,16 @@ export default function RadiationPrescriptionDetailPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-x-4 text-muted-foreground text-xs">
                   {plan.treatment_machine && <span>Machine: {plan.treatment_machine}</span>}
-                  <span>Contouring: {plan.contouring_completed ? '✓' : '—'}</span>
-                  <span>Physics QA: {plan.physics_qa_completed ? '✓' : '—'}</span>
+                  {([['Contouring', 'contouringCompleted', plan.contouring_completed], ['Physics QA', 'physicsQaCompleted', plan.physics_qa_completed]] as const).map(([label, field, done]) => (
+                    <label key={field} className="flex items-center gap-2">
+                      <input
+                        type="checkbox" className="accent-primary" checked={done}
+                        disabled={!open || plan.planning_status === 'APPROVED' || updateRadiationPlan.isPending}
+                        onChange={(e) => updateRadiationPlan.mutate({ id: plan.id, data: { [field]: e.target.checked } })}
+                      />
+                      {label} done
+                    </label>
+                  ))}
                   {plan.approved_at && (
                     <span>Approved: {new Date(plan.approved_at).toLocaleDateString()}</span>
                   )}
@@ -614,6 +655,8 @@ export default function RadiationPrescriptionDetailPage() {
                 </Button>
               </div>
             ))}
+
+            <FormError error={approvePlan.error ?? updateRadiationPlan.error} />
 
             {showPlanForm && (
               <div className="border rounded-md p-4 space-y-4 bg-muted/20">
@@ -662,6 +705,7 @@ export default function RadiationPrescriptionDetailPage() {
                     value={planNotes} onChange={(e) => setPlanNotes(e.target.value)}
                   />
                 </div>
+                <FormError error={createPlan.error} />
                 <div className="flex gap-2">
                   <Button size="sm" onClick={handleCreatePlan} disabled={createPlan.isPending}>
                     {createPlan.isPending ? 'Saving...' : 'Save Plan'}
@@ -687,8 +731,8 @@ export default function RadiationPrescriptionDetailPage() {
               open={fractionsOpen}
               onToggle={() => setFractionsOpen((v) => !v)}
               action={
-                fractions.length === 0 && !showBulkForm ? (
-                  <Button size="sm" variant="outline" onClick={() => setShowBulkForm(true)}>
+                open && scheduledCount < plannedCount && !showBulkForm ? (
+                  <Button size="sm" variant="outline" onClick={openBulkForm}>
                     <Plus className="h-3 w-3 mr-1" />Generate Fractions
                   </Button>
                 ) : undefined
@@ -714,16 +758,13 @@ export default function RadiationPrescriptionDetailPage() {
               {/* Bulk generate form */}
               {showBulkForm && (
                 <div className="border rounded-md p-4 space-y-4 bg-muted/20">
-                  <h4 className="font-medium text-sm">Generate Fraction Schedule</h4>
+                  <div>
+                    <h4 className="font-medium text-sm">Generate Fraction Schedule</h4>
+                    <p className="text-xs text-muted-foreground">
+                      {plannedCount - scheduledCount} fractions of {Number(rx.dose_per_fraction_gy ?? 0)} Gy, as prescribed
+                    </p>
+                  </div>
                   <div className="grid grid-cols-2 gap-4">
-                    <div className="space-y-1">
-                      <Label className="text-xs">Number of Fractions *</Label>
-                      <Input type="number" placeholder={String(rx.planned_fractions ?? '')} value={fractionCount} onChange={(e) => setFractionCount(e.target.value)} />
-                    </div>
-                    <div className="space-y-1">
-                      <Label className="text-xs">Dose / Fraction (Gy)</Label>
-                      <Input type="number" step="0.01" placeholder={String(rx.dose_per_fraction_gy ?? '')} value={fractionDose} onChange={(e) => setFractionDose(e.target.value)} />
-                    </div>
                     <div className="space-y-1">
                       <Label className="text-xs">Start Date</Label>
                       <Input type="date" value={fractionStart} onChange={(e) => setFractionStart(e.target.value)} />
@@ -733,8 +774,16 @@ export default function RadiationPrescriptionDetailPage() {
                       <Input placeholder="e.g. TrueBeam 1" value={fractionMachine} onChange={(e) => setFractionMachine(e.target.value)} />
                     </div>
                   </div>
-                  <div className="flex gap-2">
-                    <Button size="sm" onClick={handleBulkCreate} disabled={!fractionCount || bulkCreate.isPending}>
+                  {fractionPattern && <FractionScheduleFields value={fractionPattern} onChange={setFractionPattern} />}
+                  {fractionPattern && (
+                    <FractionPreview
+                      startDate={fractionStart} count={plannedCount - scheduledCount}
+                      dosePerFraction={Number(rx.dose_per_fraction_gy ?? 0)} pattern={fractionPattern}
+                    />
+                  )}
+                  <FormError error={bulkCreate.error} />
+                <div className="flex gap-2">
+                    <Button size="sm" onClick={handleBulkCreate} disabled={!fractionStart || bulkCreate.isPending}>
                       {bulkCreate.isPending ? 'Creating...' : 'Generate'}
                     </Button>
                     <Button size="sm" variant="outline" onClick={() => setShowBulkForm(false)}>Cancel</Button>
@@ -763,13 +812,16 @@ export default function RadiationPrescriptionDetailPage() {
                         <tr key={f.id} className="border-b last:border-0 hover:bg-muted/20">
                           <td className="px-3 py-2 font-mono">{f.fraction_number}</td>
                           <td className="px-3 py-2">
-                            {f.planned_date ? new Date(f.planned_date).toLocaleDateString() : '—'}
+                            {f.planned_date ? formatDate(f.planned_date) : '—'}
                           </td>
                           <td className="px-3 py-2">
                             {f.actual_date ? new Date(f.actual_date).toLocaleString() : '—'}
                           </td>
                           <td className="px-3 py-2">{f.planned_dose_gy != null ? `${f.planned_dose_gy} Gy` : '—'}</td>
-                          <td className="px-3 py-2">{f.delivered_dose_gy != null ? `${f.delivered_dose_gy} Gy` : '—'}</td>
+                          <td className="px-3 py-2">
+                            {f.delivered_dose_gy != null ? `${f.delivered_dose_gy} Gy` : '—'}
+                            {f.dose_variance_reason && <p className="text-muted-foreground">{f.dose_variance_reason}</p>}
+                          </td>
                           <td className="px-3 py-2">{f.treatment_machine ?? '—'}</td>
                           <td className="px-3 py-2">
                             <Badge
@@ -778,23 +830,18 @@ export default function RadiationPrescriptionDetailPage() {
                             >
                               {f.status}
                             </Badge>
+                            {f.interruption_reason && <p className="mt-1 text-muted-foreground">{f.interruption_reason}</p>}
                           </td>
                           <td className="px-3 py-2">
-                            {(f.status === 'SCHEDULED' || f.status === 'RESCHEDULED') && (
+                            {open && (f.status === 'SCHEDULED' || f.status === 'RESCHEDULED') && (
                               <div className="flex gap-1">
-                                <button
-                                  className="text-green-700 hover:underline text-xs"
-                                  onClick={() => handleDeliver(f)}
-                                >
-                                  Deliver
-                                </button>
-                                <span className="text-muted-foreground">·</span>
-                                <button
-                                  className="text-amber-700 hover:underline text-xs"
-                                  onClick={() => handleMarkMissed(f)}
-                                >
-                                  Miss
-                                </button>
+                                {rx.status === 'ACTIVE' && (
+                                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setDelivering(f)}>Deliver</Button>
+                                )}
+                                <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setMoving(f)}>Move</Button>
+                                {rx.status === 'ACTIVE' && (
+                                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setMissing(f)}>Missed</Button>
+                                )}
                               </div>
                             )}
                           </td>
@@ -808,7 +855,7 @@ export default function RadiationPrescriptionDetailPage() {
               {fractions.length === 0 && !showBulkForm && (
                 <div className="text-sm text-muted-foreground space-y-2">
                   <p>No fractions generated yet.</p>
-                  <Button size="sm" variant="outline" onClick={() => setShowBulkForm(true)}>
+                  <Button size="sm" variant="outline" onClick={openBulkForm}>
                     <Plus className="h-3 w-3 mr-1" />Generate Fraction Schedule
                   </Button>
                 </div>
@@ -826,7 +873,7 @@ export default function RadiationPrescriptionDetailPage() {
             open={reviewOpen}
             onToggle={() => setReviewOpen((v) => !v)}
             action={
-              !showReviewForm && (
+              rx.status === 'ACTIVE' && !showReviewForm && (
                 <Button size="sm" variant="outline" onClick={() => setShowReviewForm(true)}>
                   <Plus className="h-3 w-3 mr-1" />Add Review
                 </Button>
@@ -905,6 +952,7 @@ export default function RadiationPrescriptionDetailPage() {
                     value={reviewNotes} onChange={(e) => setReviewNotes(e.target.value)}
                   />
                 </div>
+                <FormError error={createReview.error} />
                 <div className="flex gap-2">
                   <Button size="sm" onClick={handleCreateReview} disabled={!reviewDate || createReview.isPending}>
                     {createReview.isPending ? 'Saving...' : 'Save Review'}
@@ -945,7 +993,7 @@ export default function RadiationPrescriptionDetailPage() {
                   <div>
                     <p className="text-xs text-muted-foreground uppercase tracking-wide mb-1">Completion Date</p>
                     <p className="font-medium">
-                      {completion.completion_date ? new Date(completion.completion_date).toLocaleDateString() : '—'}
+                      {completion.completion_date ? formatDayMonthYear(completion.completion_date) : '—'}
                     </p>
                   </div>
                   <div>
@@ -969,6 +1017,12 @@ export default function RadiationPrescriptionDetailPage() {
                     <p className="font-medium">{completion.interruptions ? 'Yes' : 'No'}</p>
                   </div>
                 </div>
+                {completion.early_completion_reason && (
+                  <div className="p-3 rounded-md bg-muted/40">
+                    <p className="text-xs text-muted-foreground mb-1">Ended Early</p>
+                    <p>{completion.early_completion_reason}</p>
+                  </div>
+                )}
                 {completion.acute_toxicity_summary && (
                   <div className="p-3 rounded-md bg-muted/40">
                     <p className="text-xs text-muted-foreground mb-1">Acute Toxicity Summary</p>
@@ -996,14 +1050,16 @@ export default function RadiationPrescriptionDetailPage() {
                     <Label className="text-xs">Completion Date</Label>
                     <Input type="date" value={completionDate} onChange={(e) => setCompletionDate(e.target.value)} />
                   </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Delivered Total Dose (Gy)</Label>
-                    <Input type="number" step="0.01" placeholder={String(rx.total_dose_gy ?? '')} value={deliveredTotalDose} onChange={(e) => setDeliveredTotalDose(e.target.value)} />
+                  <div className="space-y-1 text-sm">
+                    <p className="text-xs text-muted-foreground">Delivered so far</p>
+                    <p className="font-medium">{deliveredCount} of {plannedCount} fractions, {deliveredDose} of {Number(rx.total_dose_gy ?? 0)} Gy</p>
                   </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">Delivered Fractions</Label>
-                    <Input type="number" placeholder={String(rx.planned_fractions ?? deliveredCount)} value={deliveredFractionsCount} onChange={(e) => setDeliveredFractionsCount(e.target.value)} />
-                  </div>
+                  {endsEarly && (
+                    <div className="col-span-2 space-y-1">
+                      <Label htmlFor="earlyReason" className="text-xs">Reason for ending before the prescribed dose *</Label>
+                      <Textarea id="earlyReason" className="min-h-[60px]" value={earlyReason} onChange={(e) => setEarlyReason(e.target.value)} />
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 text-sm">
                   <input type="checkbox" checked={hasInterruptions} onChange={(e) => setHasInterruptions(e.target.checked)} />
@@ -1042,8 +1098,9 @@ export default function RadiationPrescriptionDetailPage() {
                     value={followupPlan} onChange={(e) => setFollowupPlan(e.target.value)}
                   />
                 </div>
+                <FormError error={createCompletion.error} />
                 <div className="flex gap-2">
-                  <Button size="sm" onClick={handleCreateCompletion} disabled={createCompletion.isPending}>
+                  <Button size="sm" onClick={handleCreateCompletion} disabled={createCompletion.isPending || (endsEarly && !earlyReason.trim())}>
                     {createCompletion.isPending ? 'Saving...' : 'Save Completion Summary'}
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setShowCompletionForm(false)}>Cancel</Button>

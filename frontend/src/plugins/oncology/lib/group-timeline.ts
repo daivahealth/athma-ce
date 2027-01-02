@@ -14,22 +14,25 @@ export interface TimelineGroupNode {
   category: 'chemotherapy' | 'radiation';
   /** Protocol / modality name shown in the group header. */
   label: string;
-  /** One row per rendered session - for chemo, de-duplicated to one (most-advanced) event per cycle. Oldest first. */
+  /** One row per rendered session - for chemo, one (its latest state) per cycle and day. Oldest first. */
   events: CancerTimelineEvent[];
   startDate: string;
   endDate: string;
   /** e.g. "Cycles 1-4" for chemo, derived from metadata.cycleNumber. */
   cycleRange?: string;
+  /** Chemo: cycles with every treatment day done. Radiation: 1 once the course is completed. */
   completedCount: number;
   heldOrCancelledCount: number;
   /** Cycles that were held (deferred) at some point, even if later given. Chemo only. */
   heldCycles: number[];
-  /** Distinct cycles/sessions actually recorded. */
+  /** Treatment days (chemo) or milestones (radiation) recorded. */
   sessionCount: number;
   /** Planned total from the protocol, when known (chemo only). */
   totalPlanned?: number;
   /** Best-known values merged across every event in the group (later events win ties). */
   bsa?: number;
+  /** Radiation prescription cancelled. */
+  cancelled?: boolean;
   modality?: string;
   technique?: string;
   target?: string;
@@ -54,14 +57,28 @@ const CHEMO_STAGE_RANK: Record<string, number> = {
   chemo_completed: 4,
 };
 
+type Meta = Record<string, unknown>;
+/** The course's state now, added to chemo and radiation events by the server. */
+const courseOf = (event: CancerTimelineEvent): Meta => (event.metadata?.course as Meta | undefined) ?? {};
+
+/** A schedule or prescription is one course; older events without one fall back to protocol or modality. */
 function groupKeyFor(event: CancerTimelineEvent, category: string): string {
-  return category === 'chemotherapy'
-    ? `chemo::${event.cancer_diagnosis_id ?? 'x'}::${event.metadata?.protocol ?? 'unknown'}`
-    : `radiation::${event.cancer_diagnosis_id ?? 'x'}::${event.metadata?.modality ?? event.metadata?.technique ?? 'unknown'}`;
+  const m = event.metadata ?? {};
+  const course = courseOf(event);
+  const diagnosis = event.cancer_diagnosis_id ?? 'x';
+  if (category === 'chemotherapy') {
+    return course.treatmentPlanId
+      ? `chemo::${course.treatmentPlanId}`
+      : `chemo::${diagnosis}::${course.protocolId ?? m.protocol ?? 'unknown'}`;
+  }
+  return event.source_entity === 'radiation_prescription' && event.source_id
+    ? `radiation::${event.source_id}`
+    : `radiation::${diagnosis}::${m.modality ?? m.technique ?? 'unknown'}`;
 }
 
 function groupLabel(category: string, events: CancerTimelineEvent[]): string {
-  const m = events[events.length - 1]?.metadata ?? {};
+  const last = events[events.length - 1];
+  const m = { ...last?.metadata, ...(last ? courseOf(last) : {}) } as Meta;
   if (category === 'chemotherapy') {
     return (m.protocol as string) || 'Chemotherapy course';
   }
@@ -70,9 +87,7 @@ function groupLabel(category: string, events: CancerTimelineEvent[]): string {
 }
 
 function cycleRangeFor(events: CancerTimelineEvent[]): string | undefined {
-  const cycles = events
-    .map((e) => e.metadata?.cycleNumber)
-    .filter((c): c is number => typeof c === 'number');
+  const cycles = events.map(cycleOf).filter((c): c is number => c !== undefined);
   if (cycles.length === 0) return undefined;
   const min = Math.min(...cycles);
   const max = Math.max(...cycles);
@@ -80,36 +95,54 @@ function cycleRangeFor(events: CancerTimelineEvent[]): string | undefined {
 }
 
 function num(v: unknown): number | undefined {
-  return typeof v === 'number' ? v : undefined;
+  // Database decimals arrive as strings
+  const n = typeof v === 'string' && v.trim() ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
 }
+
+export const cycleOf = (e: CancerTimelineEvent) => num(courseOf(e).cycleNumber) ?? num(e.metadata?.cycleNumber);
+export const dayOf = (e: CancerTimelineEvent) => num(courseOf(e).dayNumber) ?? num(e.metadata?.dayNumber);
 
 function str(v: unknown): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
 /**
- * Collapses same-cycle chemo lifecycle events (ordered -> approved ->
- * started -> completed/held/cancelled, each logged as its own timeline
- * event) down to one row per cycle, keeping the most advanced status.
- * Radiation events aren't collapsed - prescribed/started/completed are
- * distinct milestones for one course, not repeats of the same session.
+ * Collapses the lifecycle events of one treatment day (ordered -> approved ->
+ * started -> completed/held/cancelled, each its own timeline event) down to one
+ * row per cycle and day, keeping the latest state. Completed and cancelled are
+ * final; a day resumed after a hold is no longer held. Input is oldest first.
  */
-function dedupeByCycle(events: CancerTimelineEvent[]): CancerTimelineEvent[] {
-  const byCycle = new Map<number | string, CancerTimelineEvent>();
-  const order: (number | string)[] = [];
+function dedupeByDay(events: CancerTimelineEvent[]): CancerTimelineEvent[] {
+  const byDay = new Map<string, CancerTimelineEvent>();
+  const final = (e: CancerTimelineEvent) => ['chemo_completed', 'chemo_cancelled'].includes(e.event_type);
   for (const event of events) {
-    const cycle = (event.metadata?.cycleNumber as number | undefined) ?? event.id;
-    const existing = byCycle.get(cycle);
-    if (!existing) {
-      byCycle.set(cycle, event);
-      order.push(cycle);
-      continue;
-    }
-    const existingRank = CHEMO_STAGE_RANK[existing.event_type] ?? -1;
-    const newRank = CHEMO_STAGE_RANK[event.event_type] ?? -1;
-    if (newRank >= existingRank) byCycle.set(cycle, event);
+    const cycle = cycleOf(event);
+    const key = cycle === undefined ? event.id : `${cycle}:${dayOf(event) ?? 1}`;
+    const existing = byDay.get(key);
+    const replaces = !existing || (!final(existing) && (
+      event.event_date > existing.event_date
+      || (CHEMO_STAGE_RANK[event.event_type] ?? -1) >= (CHEMO_STAGE_RANK[existing.event_type] ?? -1)
+    )) || event.event_type === 'chemo_completed';
+    if (replaces) byDay.set(key, event);
   }
-  return order.map((c) => byCycle.get(c)!);
+  return [...byDay.values()].sort((a, b) => a.event_date.localeCompare(b.event_date));
+}
+
+/** Cycles in which every planned treatment day is completed, not just one of them. */
+function completedCycles(days: CancerTimelineEvent[]): number[] {
+  const byCycle = new Map<number, CancerTimelineEvent[]>();
+  for (const e of days) {
+    const cycle = cycleOf(e);
+    if (cycle !== undefined) byCycle.set(cycle, [...(byCycle.get(cycle) ?? []), e]);
+  }
+  return [...byCycle].filter(([, events]) => {
+    const done = new Set(events.filter((e) => e.event_type === 'chemo_completed').map((e) => dayOf(e) ?? 1));
+    const planned = events.map((e) => courseOf(e).cycleTreatmentDays).find(Array.isArray) as unknown[] | undefined;
+    return planned?.length
+      ? planned.every((d) => done.has(Number(d)))
+      : events.every((e) => e.event_type === 'chemo_completed' || e.event_type === 'chemo_cancelled') && done.size > 0;
+  }).map(([cycle]) => cycle);
 }
 
 /**
@@ -150,15 +183,15 @@ export function groupTimelineEvents(
     const category = getCategory(rawEvents[0].event_type) as 'chemotherapy' | 'radiation';
     const sessions =
       category === 'chemotherapy'
-        ? dedupeByCycle([...rawEvents].sort((a, b) => a.event_date.localeCompare(b.event_date)))
+        ? dedupeByDay([...rawEvents].sort((a, b) => a.event_date.localeCompare(b.event_date)))
         : [...rawEvents].sort((a, b) => a.event_date.localeCompare(b.event_date));
 
     for (const e of rawEvents) groupedEventIds.add(e.id);
     if (sessions.length < 2) continue; // nothing to collapse
 
-    const completedCount = sessions.filter(
-      (e) => e.event_type === 'chemo_completed' || e.event_type === 'radiation_completed',
-    ).length;
+    const completedCount = category === 'chemotherapy'
+      ? num(courseOf(rawEvents[rawEvents.length - 1]).completedCycles) ?? completedCycles(sessions).length
+      : sessions.filter((e) => e.event_type === 'radiation_completed').length;
     const heldOrCancelledCount = sessions.filter(
       (e) => e.event_type === 'chemo_held' || e.event_type === 'chemo_cancelled',
     ).length;
@@ -169,9 +202,11 @@ export function groupTimelineEvents(
     const merged: Record<string, unknown> = {};
     for (const e of [...rawEvents].sort((a, b) => a.event_date.localeCompare(b.event_date))) {
       for (const [k, v] of Object.entries(e.metadata ?? {})) {
-        if (v !== undefined && v !== null) merged[k] = v;
+        if (k !== 'course' && v !== undefined && v !== null) merged[k] = v;
       }
     }
+    // What the course says now beats what its events recorded at the time
+    const course = courseOf(rawEvents[rawEvents.length - 1]);
 
     groupNodeByKey.set(key, {
       kind: 'group',
@@ -188,20 +223,21 @@ export function groupTimelineEvents(
         ...new Set(
           rawEvents
             .filter((e) => e.event_type === 'chemo_held')
-            .map((e) => e.metadata?.cycleNumber)
-            .filter((c): c is number => typeof c === 'number'),
+            .map(cycleOf)
+            .filter((c): c is number => c !== undefined),
         ),
       ].sort((a, b) => a - b),
       sessionCount: sessions.length,
-      totalPlanned: num(merged.protocolTotalCycles),
+      totalPlanned: num(course.totalCycles) ?? num(merged.protocolTotalCycles),
       bsa: num(merged.bsa),
+      cancelled: course.prescriptionStatus === 'CANCELLED' || undefined,
       modality: str(merged.modality),
       technique: str(merged.technique),
-      target: str(merged.scanRegion),
-      totalDoseGy: num(merged.totalDoseGy),
-      deliveredTotalDoseGy: num(merged.deliveredTotalDoseGy),
-      plannedFractions: num(merged.plannedFractions),
-      deliveredFractions: num(merged.deliveredFractions),
+      target: str(course.site) ?? str(merged.scanRegion),
+      totalDoseGy: num(course.totalDoseGy) ?? num(merged.totalDoseGy),
+      deliveredTotalDoseGy: num(course.deliveredDoseGy) ?? num(merged.deliveredTotalDoseGy),
+      plannedFractions: num(course.plannedFractions) ?? num(merged.plannedFractions),
+      deliveredFractions: num(course.deliveredFractions) ?? num(merged.deliveredFractions),
       // Oldest-first, a course sits where it began; newest-first, where its latest session
       // falls, so an ongoing course stays near the top.
       sortDate: newestFirst ? sessions[sessions.length - 1].event_date : sessions[0].event_date,

@@ -21,11 +21,18 @@ import { useStaffList } from '@/modules/foundation/hooks/use-staff';
 import { useAuthStore } from '@/lib/stores/auth-store';
 import { getSession } from '@/lib/api/client';
 import { getApiErrorMessage } from '@/lib/api/errors';
+import { AdministrationTracker } from '@/plugins/oncology/components/AdministrationTracker';
+import { ReasonDialog } from '@/plugins/oncology/components/ReasonDialog';
 import { LoadingState, StatusBadge } from '@/plugins/oncology/components/shared';
+import { DaySheet } from '@/plugins/oncology/components/treatment-schedule/DaySheet';
+import {
+  administrationGaps, administrationRows, chemoItems, drugState, preparationComplete,
+} from '@/plugins/oncology/lib/administration';
+import { formatInstant, fromLocalInput, toLocalInput } from '@/plugins/oncology/lib/datetime-local';
 import type {
   AdverseReaction, AdministrationDetail, DrugPreparationDetail, NurseVerificationChecklist,
 } from '@/plugins/oncology/types';
-import { formatDayMonthYear } from '@/plugins/oncology/lib/treatment-day';
+import { formatDayMonthYear, formatDose, todayIso } from '@/plugins/oncology/lib/treatment-day';
 
 const CTCAE_TYPES = [
   'Infusion reaction', 'Nausea', 'Vomiting', 'Hypotension', 'Hypersensitivity',
@@ -81,6 +88,39 @@ function WorkflowHistory({ order }: { order: NonNullable<ReturnType<typeof useCh
   );
 }
 
+/** What was given, per drug (read-only). */
+function AdministrationTable({ rows }: { rows: AdministrationDetail[] }) {
+  return (
+    <div className="border rounded-md overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead className="bg-muted/50">
+          <tr>
+            {['Drug', 'Ordered', 'Given', 'Started', 'Ended', 'Rate', 'IV Site'].map((h) => (
+              <th key={h} className="text-left p-2 font-medium text-xs">{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y">
+          {rows.map((d, i) => (
+            <tr key={d.sequence ?? i}>
+              <td className="p-2 font-medium">{d.drug}</td>
+              <td className="p-2 text-xs">{d.plannedDose != null ? `${d.plannedDose} ${d.doseUnit ?? ''}` : '—'}</td>
+              <td className="p-2 text-xs font-medium">{d.actualDose != null ? `${d.actualDose} ${d.doseUnit ?? ''}` : '—'}</td>
+              <td className="p-2 text-xs text-muted-foreground">{formatInstant(d.startedAt)}</td>
+              <td className="p-2 text-xs text-muted-foreground">
+                {formatInstant(d.stoppedAt ?? d.completedAt)}
+                {drugState(d) === 'stopped' && <div className="text-destructive">Stopped: {d.stopReason}</div>}
+              </td>
+              <td className="p-2 text-xs">{d.ratePerHour ? `${d.ratePerHour} mL/hr` : '—'}</td>
+              <td className="p-2 text-xs">{d.accessSite || '—'}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function ctcaeBadgeClass(grade: number) {
   if (grade >= 4) return 'bg-red-100 text-red-700';
   if (grade === 3) return 'bg-orange-100 text-orange-700';
@@ -117,10 +157,9 @@ export default function ChemoOrderDetailPage() {
   const [checklistDraft, setChecklistDraft] = useState<Record<string, unknown> | null>(null);
 
   // Hold / Cancel
-  const [holdReason, setHoldReason] = useState('');
-  const [cancelReason, setCancelReason] = useState('');
   const [showHoldForm, setShowHoldForm] = useState(false);
   const [showCancelForm, setShowCancelForm] = useState(false);
+  const [showResumeForm, setShowResumeForm] = useState(false);
 
   // ── Drug Preparation + Nurse Verification (status: approved) ──────────
   // The value is never read - only the setter is called. Elided binding keeps
@@ -139,16 +178,13 @@ export default function ChemoOrderDetailPage() {
   const [showCompleteForm, setShowCompleteForm] = useState(false);
   const [completeNotes, setCompleteNotes] = useState('');
 
-  // Seed administration details from order when available
+  // One row per ordered drug, whatever was saved so far. Re-seeded when administration
+  // starts (rows come from the server), not on every refetch, so typing is kept.
   useEffect(() => {
     if (!order) return;
-    if (order.administration_details?.length) {
-      setAdminDetails(order.administration_details as AdministrationDetail[]);
-    }
-    if (order.adverse_reactions?.length) {
-      setAdverseReactions(order.adverse_reactions as AdverseReaction[]);
-    }
-  }, [order?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    setAdminDetails(administrationRows(order.items, order.administration_details));
+    setAdverseReactions(order.adverse_reactions ?? []);
+  }, [order?.id, order?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isLoading) return <LoadingState />;
   if (!order) return <div className="p-8 text-muted-foreground">Order not found.</div>;
@@ -159,7 +195,8 @@ export default function ChemoOrderDetailPage() {
   const failed = mutations.find((m) => m.isError);
   const actionError = failed ? getApiErrorMessage(failed.error, 'The action could not be completed') : null;
 
-  const regimenDrugs = (order.protocol_regimen ?? []).map((d) => d.drug);
+  const orderedItems = chemoItems(order.items);
+  const regimenDrugs = [...new Set(orderedItems.map((d) => d.drug ?? d.label))];
   const checklist = (order.pre_chemo_checklist ?? {}) as Record<string, unknown>;
 
   // `required` items must all be confirmed before the server will approve the order.
@@ -185,53 +222,35 @@ export default function ChemoOrderDetailPage() {
   };
 
   const initDrugPrep = () => {
-    setDrugPrep(regimenDrugs.map((d) => ({
-      drug: d,
+    setDrugPrep(orderedItems.map((d) => ({
+      drug: d.drug ?? d.label,
+      sequence: d.sequence,
       preparedBy: '',
-      preparedAt: new Date().toISOString().slice(0, 16),
+      preparedAt: new Date().toISOString(),
       lotNumber: '',
       expiryDate: '',
-      diluent: '',
+      diluent: d.diluent ?? '',
       finalVolumeMl: undefined,
     })));
     setNurseChecklist(emptyNurseChecklist());
     setShowVerifyForm(true);
   };
 
-  const initAdminDetails = () => {
-    const existing = (order.administration_details ?? []) as AdministrationDetail[];
-    const now = new Date().toISOString().slice(0, 16);
-    const seeded = regimenDrugs.map((d) => {
-      const ex = existing.find((x) => x.drug === d);
-      return ex ?? { drug: d, startedAt: now };
-    });
-    setAdminDetails(seeded);
-  };
-
+  const prepComplete = drugPrep.length > 0 && preparationComplete(drugPrep, todayIso());
+  const gaps = administrationGaps(adminDetails);
   const nurseChecklistAllPassed = NURSE_CHECKLIST_ITEMS.every((item) => nurseChecklist[item.key]);
 
-  function updateDrugPrep(i: number, field: keyof DrugPreparationDetail, value: string | number) {
+  function updateDrugPrep(i: number, field: keyof DrugPreparationDetail, value: string | number | undefined) {
     setDrugPrep((p) => p.map((x, idx) => idx === i ? { ...x, [field]: value } : x));
-  }
-
-  function updateAdminDetail(i: number, field: keyof AdministrationDetail, value: string | number) {
-    setAdminDetails((p) => p.map((x, idx) => idx === i ? { ...x, [field]: value } : x));
   }
 
   function updateAdverseReaction(i: number, field: keyof AdverseReaction, value: string | number) {
     setAdverseReactions((p) => p.map((x, idx) => idx === i ? { ...x, [field]: value } : x));
   }
 
-  function markDrugStarted(i: number) {
-    updateAdminDetail(i, 'startedAt', new Date().toISOString().slice(0, 16));
-  }
-
-  function markDrugCompleted(i: number) {
-    updateAdminDetail(i, 'completedAt', new Date().toISOString().slice(0, 16));
-  }
-
-  function saveProgress() {
-    progress.mutate({ id: params.id, data: { administrationDetails: adminDetails, adverseReactions } });
+  function saveProgress(rows: AdministrationDetail[] = adminDetails) {
+    setAdminDetails(rows);
+    progress.mutate({ id: params.id, data: { administrationDetails: rows, adverseReactions } });
   }
 
   const worstCtcaeGrade = adverseReactions.length
@@ -384,7 +403,7 @@ export default function ChemoOrderDetailPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Review the order summary, protocol regimen, dose calculations, and pre-chemo checklist below before approving.
+              Review the order summary, calculated doses and pre-chemo checklist below before approving.
             </p>
             {isOwnOrder && (
               <p className="text-xs text-amber-600 flex items-center gap-1">
@@ -465,23 +484,28 @@ export default function ChemoOrderDetailPage() {
               <div className="space-y-3">
                 {drugPrep.map((dp, i) => (
                   <div key={i} className="border rounded-lg p-3 space-y-2 bg-background">
-                    <div className="font-medium text-sm text-violet-700">{dp.drug}</div>
+                    <div className="text-sm">
+                      <span className="font-medium">{dp.drug}</span>
+                      <span className="ml-2 text-muted-foreground">
+                        {(() => { const item = orderedItems.find((x) => x.sequence === dp.sequence); return item ? `Prepare ${formatDose(item)}` : ''; })()}
+                      </span>
+                    </div>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                       <div className="space-y-1">
-                        <Label className="text-xs">Prepared by</Label>
+                        <Label className="text-xs">Prepared by *</Label>
                         <Input className="h-8" placeholder="Pharmacist name / ID" value={dp.preparedBy} onChange={(e) => updateDrugPrep(i, 'preparedBy', e.target.value)} />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-xs">Prepared at</Label>
-                        <Input className="h-8" type="datetime-local" value={dp.preparedAt} onChange={(e) => updateDrugPrep(i, 'preparedAt', e.target.value)} />
+                        <Label className="text-xs">Prepared at *</Label>
+                        <Input className="h-8" type="datetime-local" value={toLocalInput(dp.preparedAt)} onChange={(e) => updateDrugPrep(i, 'preparedAt', fromLocalInput(e.target.value) ?? '')} />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-xs">Lot number</Label>
+                        <Label className="text-xs">Lot number *</Label>
                         <Input className="h-8" placeholder="e.g. LOT-2024-001" value={dp.lotNumber ?? ''} onChange={(e) => updateDrugPrep(i, 'lotNumber', e.target.value)} />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-xs">Expiry date</Label>
-                        <Input className="h-8" type="date" value={dp.expiryDate ?? ''} onChange={(e) => updateDrugPrep(i, 'expiryDate', e.target.value)} />
+                        <Label className="text-xs">Expiry date *</Label>
+                        <Input className="h-8" type="date" min={todayIso()} value={dp.expiryDate ?? ''} onChange={(e) => updateDrugPrep(i, 'expiryDate', e.target.value)} />
                       </div>
                       <div className="space-y-1">
                         <Label className="text-xs">Diluent</Label>
@@ -489,13 +513,19 @@ export default function ChemoOrderDetailPage() {
                       </div>
                       <div className="space-y-1">
                         <Label className="text-xs">Final volume (mL)</Label>
-                        <Input className="h-8" type="number" placeholder="e.g. 250" value={dp.finalVolumeMl ?? ''} onChange={(e) => updateDrugPrep(i, 'finalVolumeMl', parseFloat(e.target.value))} />
+                        <Input className="h-8" type="number" placeholder="e.g. 250" value={dp.finalVolumeMl ?? ''} onChange={(e) => updateDrugPrep(i, 'finalVolumeMl', e.target.value === '' ? undefined : Number(e.target.value))} />
                       </div>
                     </div>
                   </div>
                 ))}
               </div>
             </div>
+
+            {!prepComplete && (
+              <p className="text-xs text-warning flex items-center gap-1">
+                <AlertTriangle className="h-3.5 w-3.5" />Every drug needs who prepared it, when, its lot number and an expiry date that has not passed.
+              </p>
+            )}
 
             {/* Nurse Bedside Verification */}
             <div>
@@ -554,7 +584,7 @@ export default function ChemoOrderDetailPage() {
                   nurseVerificationChecklist: nurseChecklist as unknown as Record<string, unknown>,
                   drugPreparationDetails: drugPrep,
                 })}
-                disabled={isMutating || !nurseChecklistAllPassed}
+                disabled={isMutating || !nurseChecklistAllPassed || !prepComplete}
               >
                 <CheckCircle className="h-4 w-4 mr-2" />Complete Verification
               </Button>
@@ -575,7 +605,7 @@ export default function ChemoOrderDetailPage() {
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">Order verified. Click Start Administration to begin the infusion and open the live drug tracking view.</p>
             <div className="flex gap-2 flex-wrap">
-              <Button onClick={() => { start.mutate(params.id); initAdminDetails(); }} disabled={isMutating}>
+              <Button onClick={() => start.mutate(params.id)} disabled={isMutating}>
                 <Activity className="h-4 w-4 mr-2" />Start Administration
               </Button>
               {!showHoldForm && !showCancelForm && (
@@ -600,10 +630,10 @@ export default function ChemoOrderDetailPage() {
                 <Activity className="h-5 w-5 text-blue-600 animate-pulse" />Administration In Progress
               </CardTitle>
               <div className="flex gap-2">
-                <Button size="sm" variant="outline" onClick={saveProgress} disabled={isMutating}>Save Progress</Button>
+                <Button size="sm" variant="outline" onClick={() => saveProgress()} disabled={isMutating}>Save Progress</Button>
                 {!showCompleteForm && (
                   <Button size="sm" onClick={() => setShowCompleteForm(true)}>
-                    <CheckCircle className="h-4 w-4 mr-2" />Complete Cycle
+                    <CheckCircle className="h-4 w-4 mr-2" />Complete Day {order.day_number}
                   </Button>
                 )}
               </div>
@@ -614,52 +644,7 @@ export default function ChemoOrderDetailPage() {
             {/* Per-drug tracker */}
             <div>
               <h3 className="font-semibold text-sm mb-3">Drug-by-Drug Administration</h3>
-              <div className="space-y-3">
-                {adminDetails.map((d, i) => {
-                  const isStarted = !!d.startedAt;
-                  const isComplete = !!d.completedAt;
-                  return (
-                    <div key={i} className={`border rounded-lg p-3 space-y-2 ${isComplete ? 'border-green-200 bg-green-50/20' : isStarted ? 'border-blue-200 bg-blue-50/10' : 'bg-muted/10'}`}>
-                      <div className="flex items-center justify-between">
-                        <span className="font-medium text-sm">{d.drug}</span>
-                        <span className={`text-xs px-2 py-0.5 rounded-full ${isComplete ? 'bg-green-100 text-green-700' : isStarted ? 'bg-blue-100 text-blue-700' : 'bg-muted text-muted-foreground'}`}>
-                          {isComplete ? 'Completed' : isStarted ? 'Infusing' : 'Pending'}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                        <div className="space-y-1">
-                          <Label className="text-xs">Started at</Label>
-                          <Input className="h-8" type="datetime-local" value={d.startedAt ?? ''} onChange={(e) => updateAdminDetail(i, 'startedAt', e.target.value)} />
-                        </div>
-                        <div className="space-y-1">
-                          <Label className="text-xs">Completed at</Label>
-                          <Input className="h-8" type="datetime-local" value={d.completedAt ?? ''} onChange={(e) => updateAdminDetail(i, 'completedAt', e.target.value)} />
-                        </div>
-                        <div className="space-y-1">
-                          <Label className="text-xs">Rate (mL/hr)</Label>
-                          <Input className="h-8" type="number" placeholder="e.g. 100" value={d.ratePerHour ?? ''} onChange={(e) => updateAdminDetail(i, 'ratePerHour', parseFloat(e.target.value))} />
-                        </div>
-                        <div className="space-y-1">
-                          <Label className="text-xs">IV Access Site</Label>
-                          <Input className="h-8" placeholder="e.g. Right AC" value={d.accessSite ?? ''} onChange={(e) => updateAdminDetail(i, 'accessSite', e.target.value)} />
-                        </div>
-                      </div>
-                      <div className="flex gap-2 pt-1">
-                        {!isStarted && (
-                          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => markDrugStarted(i)}>
-                            Mark Started Now
-                          </Button>
-                        )}
-                        {isStarted && !isComplete && (
-                          <Button size="sm" variant="outline" className="h-7 text-xs border-green-300 text-green-700 hover:bg-green-50" onClick={() => markDrugCompleted(i)}>
-                            <CheckCircle className="h-3 w-3 mr-1" />Mark Completed Now
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <AdministrationTracker rows={adminDetails} onChange={setAdminDetails} onAction={saveProgress} disabled={isMutating} />
             </div>
 
             {/* Mid-infusion adverse reactions */}
@@ -674,7 +659,7 @@ export default function ChemoOrderDetailPage() {
                   )}
                 </h3>
                 <Button type="button" size="sm" variant="outline" onClick={() => {
-                  setAdverseReactions((p) => [...p, { drug: regimenDrugs[0] ?? '', ctcaeGrade: 1, type: '', onsetTime: new Date().toISOString().slice(0, 16), description: '' }]);
+                  setAdverseReactions((p) => [...p, { drug: regimenDrugs[0] ?? '', ctcaeGrade: 1, type: '', onsetTime: new Date().toISOString(), description: '' }]);
                   setShowAdverseForm(true);
                 }}>
                   <Plus className="h-4 w-4 mr-1" />Report Reaction
@@ -716,7 +701,7 @@ export default function ChemoOrderDetailPage() {
                 </div>
               )}
               {adverseReactions.length > 0 && (
-                <Button size="sm" variant="outline" className="mt-2" onClick={saveProgress} disabled={isMutating}>
+                <Button size="sm" variant="outline" className="mt-2" onClick={() => saveProgress()} disabled={isMutating}>
                   Save Reactions
                 </Button>
               )}
@@ -725,41 +710,22 @@ export default function ChemoOrderDetailPage() {
         </Card>
       )}
 
-      {/* ── COMPLETE CYCLE FORM ── */}
+      {/* ── COMPLETE DAY FORM ── */}
       {status === 'in_progress' && showCompleteForm && (
         <Card className="border-green-300 bg-green-50/10">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <CheckCircle className="h-5 w-5 text-green-600" />Complete Cycle — Final Record
+              <CheckCircle className="h-5 w-5 text-green-600" />Complete Cycle {order.cycle_number} Day {order.day_number} — Final Record
             </CardTitle>
-            <p className="text-xs text-muted-foreground">Confirm per-drug administration times and adverse reactions, then submit to close this cycle.</p>
+            <p className="text-xs text-muted-foreground">Check what was given, then close this treatment day. Correct times and doses in the drug list above.</p>
           </CardHeader>
           <CardContent className="space-y-4">
-            {/* Final drug times review */}
-            <div className="border rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-muted/50">
-                  <tr>
-                    <th className="text-left p-2 font-medium text-xs">Drug</th>
-                    <th className="text-left p-2 font-medium text-xs">Started</th>
-                    <th className="text-left p-2 font-medium text-xs">Completed</th>
-                    <th className="text-left p-2 font-medium text-xs">Rate (mL/hr)</th>
-                    <th className="text-left p-2 font-medium text-xs">IV Site</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {adminDetails.map((d, i) => (
-                    <tr key={i}>
-                      <td className="p-2 font-medium">{d.drug}</td>
-                      <td className="p-2 text-xs"><Input className="h-7" type="datetime-local" value={d.startedAt ?? ''} onChange={(e) => updateAdminDetail(i, 'startedAt', e.target.value)} /></td>
-                      <td className="p-2 text-xs"><Input className="h-7" type="datetime-local" value={d.completedAt ?? ''} onChange={(e) => updateAdminDetail(i, 'completedAt', e.target.value)} /></td>
-                      <td className="p-2 text-xs"><Input className="h-7" type="number" placeholder="—" value={d.ratePerHour ?? ''} onChange={(e) => updateAdminDetail(i, 'ratePerHour', parseFloat(e.target.value))} /></td>
-                      <td className="p-2 text-xs"><Input className="h-7" placeholder="—" value={d.accessSite ?? ''} onChange={(e) => updateAdminDetail(i, 'accessSite', e.target.value)} /></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <AdministrationTable rows={adminDetails} />
+            {gaps.length > 0 && (
+              <p role="alert" className="text-xs text-destructive flex items-start gap-1">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />Still needed: {gaps.join('; ')}.
+              </p>
+            )}
 
             {/* Adverse reactions summary */}
             <div>
@@ -808,9 +774,9 @@ export default function ChemoOrderDetailPage() {
                   id: params.id,
                   data: { administrationDetails: adminDetails, adverseReactions, notes: completeNotes || undefined },
                 })}
-                disabled={isMutating}
+                disabled={isMutating || gaps.length > 0}
               >
-                <CheckCircle className="h-4 w-4 mr-2" />Mark Cycle Complete
+                <CheckCircle className="h-4 w-4 mr-2" />Complete Day {order.day_number}
               </Button>
               <Button variant="outline" onClick={() => setShowCompleteForm(false)}>Back</Button>
             </div>
@@ -818,33 +784,22 @@ export default function ChemoOrderDetailPage() {
         </Card>
       )}
 
-      {/* ── HOLD FORM ── */}
-      {showHoldForm && (
-        <Card className="border-amber-200 bg-amber-50/30">
-          <CardContent className="pt-4 space-y-3">
-            <Label>Reason for hold</Label>
-            <Input value={holdReason} onChange={(e) => setHoldReason(e.target.value)} placeholder="e.g. Lab values out of range, patient unwell" />
-            <div className="flex gap-2">
-              <Button size="sm" onClick={() => { hold.mutate({ id: params.id, reason: holdReason }); setShowHoldForm(false); }} disabled={isMutating}>Confirm Hold</Button>
-              <Button size="sm" variant="outline" onClick={() => setShowHoldForm(false)}>Cancel</Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* ── CANCEL FORM ── */}
-      {showCancelForm && (
-        <Card className="border-destructive/30 bg-destructive/5">
-          <CardContent className="pt-4 space-y-3">
-            <Label>Reason for cancellation</Label>
-            <Input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="e.g. Patient declined, adverse reaction, contraindication found" />
-            <div className="flex gap-2">
-              <Button size="sm" variant="destructive" onClick={() => { cancel.mutate({ id: params.id, reason: cancelReason }); setShowCancelForm(false); }} disabled={isMutating}>Confirm Cancel</Button>
-              <Button size="sm" variant="outline" onClick={() => setShowCancelForm(false)}>Back</Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+      <ReasonDialog
+        open={showHoldForm} onClose={() => setShowHoldForm(false)} title="Hold this order" confirmLabel="Hold Order"
+        placeholder="e.g. Lab values out of range, patient unwell" busy={hold.isPending} error={hold.error}
+        onConfirm={(reason) => hold.mutate({ id: params.id, reason }, { onSuccess: () => setShowHoldForm(false) })}
+      />
+      <ReasonDialog
+        open={showCancelForm} onClose={() => setShowCancelForm(false)} title="Cancel this order" confirmLabel="Cancel Order" destructive
+        placeholder="e.g. Patient declined, contraindication found" busy={cancel.isPending} error={cancel.error}
+        onConfirm={(reason) => cancel.mutate({ id: params.id, reason }, { onSuccess: () => setShowCancelForm(false) })}
+      />
+      <ReasonDialog
+        open={showResumeForm} onClose={() => setShowResumeForm(false)} title="Resume this order" confirmLabel="Resume Order"
+        description="The order returns to pending and must be approved and verified again."
+        placeholder="e.g. Counts recovered" busy={resume.isPending} error={resume.error}
+        onConfirm={(reason) => resume.mutate({ id: params.id, reason }, { onSuccess: () => setShowResumeForm(false) })}
+      />
 
       {/* ── HELD ── */}
       {status === 'held' && (
@@ -853,8 +808,8 @@ export default function ChemoOrderDetailPage() {
             <p className="text-sm font-medium text-amber-700">Order is on hold.</p>
             <p className="text-xs text-muted-foreground">Resuming returns the order to pending; it must be approved and verified again.</p>
             <div className="flex gap-2">
-              <Button variant="outline" onClick={() => resume.mutate({ id: params.id, reason: 'Resumed' })} disabled={isMutating}>Resume</Button>
-              <Button variant="outline" className="text-destructive hover:text-destructive" onClick={() => cancel.mutate({ id: params.id })} disabled={isMutating}>Cancel Order</Button>
+              <Button variant="outline" onClick={() => setShowResumeForm(true)} disabled={isMutating}>Resume</Button>
+              <Button variant="outline" className="text-destructive hover:text-destructive" onClick={() => setShowCancelForm(true)} disabled={isMutating}>Cancel Order</Button>
             </div>
           </CardContent>
         </Card>
@@ -865,7 +820,7 @@ export default function ChemoOrderDetailPage() {
         <Card className="border-green-300 bg-green-50/20">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-green-700">
-              <CheckCircle className="h-5 w-5" />Cycle {order.cycle_number} Completed
+              <CheckCircle className="h-5 w-5" />Cycle {order.cycle_number} Day {order.day_number} Completed
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
@@ -927,28 +882,21 @@ export default function ChemoOrderDetailPage() {
           </CardContent>
         </Card>
 
-        {/* Protocol Regimen */}
-        {order.protocol_regimen && order.protocol_regimen.length > 0 && (
-          <Card>
-            <CardHeader><CardTitle>Protocol Regimen</CardTitle></CardHeader>
-            <CardContent>
-              <div className="space-y-2">
-                {order.protocol_regimen.map((drug, i) => (
-                  <div key={i} className="flex items-center justify-between text-sm border-b pb-2 last:border-0 last:pb-0">
-                    <div>
-                      <span className="font-medium">{drug.drug}</span>
-                      <span className="text-muted-foreground ml-2 text-xs">{drug.route} · Day {Array.isArray(drug.day) ? drug.day.join(', ') : drug.day}</span>
-                    </div>
-                    <div className="text-right text-xs text-muted-foreground">
-                      <div>{drug.dose} {drug.unit} ({drug.doseFormula})</div>
-                      {drug.infusionDurationMin && <div>{drug.infusionDurationMin} min infusion</div>}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
-        )}
+        {/* What this order gives, with the calculated doses */}
+        <Card>
+          <CardHeader><CardTitle>Cycle {order.cycle_number} Day {order.day_number} Treatment</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            {order.items_error && (
+              <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">{order.items_error}</p>
+            )}
+            {order.items_recalculated && !order.items_error && (
+              <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+                This order was saved without its doses. They are worked out here from the current protocol; check them against the original prescription.
+              </p>
+            )}
+            {!!order.items?.length && <DaySheet items={order.items} />}
+          </CardContent>
+        </Card>
 
         {/* Pre-Chemo Checklist */}
         <Card>
@@ -1090,30 +1038,7 @@ export default function ChemoOrderDetailPage() {
         <Card>
           <CardHeader><CardTitle>Administration Timeline</CardTitle></CardHeader>
           <CardContent>
-            <div className="border rounded-md overflow-hidden">
-              <table className="w-full text-sm">
-                <thead className="bg-muted/50">
-                  <tr>
-                    <th className="text-left p-2 font-medium text-xs">Drug</th>
-                    <th className="text-left p-2 font-medium text-xs">Started</th>
-                    <th className="text-left p-2 font-medium text-xs">Completed</th>
-                    <th className="text-left p-2 font-medium text-xs">Rate</th>
-                    <th className="text-left p-2 font-medium text-xs">IV Site</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {(order.administration_details as AdministrationDetail[]).map((d, i) => (
-                    <tr key={i}>
-                      <td className="p-2 font-medium">{d.drug}</td>
-                      <td className="p-2 text-xs text-muted-foreground">{d.startedAt ? new Date(d.startedAt).toLocaleString() : '—'}</td>
-                      <td className="p-2 text-xs text-muted-foreground">{d.completedAt ? new Date(d.completedAt).toLocaleString() : '—'}</td>
-                      <td className="p-2 text-xs">{d.ratePerHour ? `${d.ratePerHour} mL/hr` : '—'}</td>
-                      <td className="p-2 text-xs">{d.accessSite ?? '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <AdministrationTable rows={order.administration_details} />
           </CardContent>
         </Card>
       )}

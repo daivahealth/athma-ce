@@ -28,8 +28,13 @@ export const formatShortDate = (iso: string) => shortFmt.format(toUtc(iso));
 export const formatDayMonthYear = (iso: string) => dmyFmt.format(toUtc(iso));
 export const isWeekend = (iso: string) => [0, 6].includes(toUtc(iso).getUTCDay());
 
-export const formatDose = (i: TreatmentItem) =>
-  i.calculatedDose != null ? `${i.calculatedDose} ${i.calculatedUnit ?? ''}`.trim() : '—';
+/** Dose per administration, with how often and the day's total when given more than once. */
+export const formatDose = (i: TreatmentItem) => {
+  if (i.calculatedDose == null) return '—';
+  const unit = i.calculatedUnit ?? '';
+  const dose = `${i.calculatedDose} ${unit}`.trim();
+  return i.dosesPerDay && i.dosesPerDay > 1 ? `${dose} × ${i.dosesPerDay}/day (${i.dailyDose} ${unit}/day)` : dose;
+};
 
 export const formatProtocolDose = (i: TreatmentItem) =>
   `${i.levelDose ?? i.protocolDose} ${i.protocolUnit ?? ''}`.trim();

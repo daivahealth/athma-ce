@@ -1,5 +1,5 @@
 import type { CancerTimelineEvent } from '../types';
-import type { TimelineGroupNode, TimelineNode } from './group-timeline';
+import { cycleOf, type TimelineGroupNode, type TimelineNode } from './group-timeline';
 import { getEventCategory, type TimelineCategory } from './timeline-category';
 
 /**
@@ -201,8 +201,8 @@ function spanFor(group: TimelineGroupNode, pos: (ms: number) => number): Journey
     from: pos(Date.parse(group.startDate)),
     to: pos(Date.parse(group.endDate)),
     ticks: group.events.map((e) => {
-      const cycle = e.metadata?.cycleNumber;
-      const deferred = typeof cycle === 'number' && group.heldCycles.includes(cycle);
+      const cycle = cycleOf(e);
+      const deferred = cycle !== undefined && group.heldCycles.includes(cycle);
       return {
         at: pos(Date.parse(e.event_date)),
         warning: isWarning(e) || deferred,

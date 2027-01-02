@@ -299,6 +299,13 @@ export class OncologyController {
     return { success: true, data: await this.oncologyService.updateTumorBoardCase(id, body) };
   }
 
+  @Post('tumor-board/:id/reopen')
+  @Permissions('oncology.tumor_board.manage')
+  @HttpCode(HttpStatus.OK)
+  async reopenTumorBoardCase(@Param('id') id: string, @Body() body: { reason?: string }) {
+    return { success: true, data: await this.oncologyService.reopenTumorBoardCase(id, body?.reason) };
+  }
+
   // ============================================
   // Chemo Protocols (Phase 2 — kept for backward compat)
   // ============================================
@@ -384,6 +391,14 @@ export class OncologyController {
   @HttpCode(HttpStatus.CREATED)
   async createChemoOrder(@Body() body: Record<string, unknown>) {
     return { success: true, data: await this.oncologyService.createChemoOrder(body) };
+  }
+
+  /** Doses for a cycle and day without saving anything. */
+  @Post('orders/preview')
+  @Permissions('oncology.chemo_order.write')
+  @HttpCode(HttpStatus.OK)
+  async previewChemoOrder(@Body() body: Record<string, unknown>) {
+    return { success: true, data: await this.oncologyService.previewChemoOrder(body) };
   }
 
   @Put('orders/:id')
@@ -792,6 +807,15 @@ export class OncologyController {
   @Permissions('oncology.radiation.write')
   async updateRadiationFraction(@Param('id') id: string, @Body() body: Record<string, unknown>) {
     return { success: true, data: await this.oncologyService.updateRadiationFraction(id, body) };
+  }
+
+  @Post('radiation/fractions/:id/miss')
+  @Permissions('oncology.radiation.write')
+  @HttpCode(HttpStatus.OK)
+  async missFraction(@Param('id') id: string, @Body() body: Record<string, unknown>) {
+    try {
+      return { success: true, data: await this.oncologyService.missFraction(id, body) };
+    } catch (err: unknown) { this.handleError('missFraction', err); }
   }
 
   @Post('radiation/fractions/:id/deliver')

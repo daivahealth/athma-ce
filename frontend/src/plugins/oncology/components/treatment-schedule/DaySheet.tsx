@@ -77,10 +77,11 @@ export function DaySheet({ items, compact }: Props) {
                       </span>
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      {formatProtocolDose(item)}
+                      {item.calculation ?? formatProtocolDose(item)}
                       {item.doseLevel ? ` (dose level ${item.doseLevel})` : ''}
                       {item.diluent ? ` · prepare in ${item.diluent}` : ''}
-                      {item.capped ? ' · capped at max dose' : ''}
+                      {item.capped && !item.calculation ? ' · capped at max dose' : ''}
+                      {item.adjustmentPercent ? ` · reduced to ${item.adjustmentPercent}%: ${item.adjustmentReason}` : ''}
                       {item.note ? ` · ${item.note}` : ''}
                     </div>
                     {item.warning && (

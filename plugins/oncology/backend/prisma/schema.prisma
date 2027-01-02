@@ -68,6 +68,8 @@ model TumorStaging {
   stagingType         String   @default("clinical") @map("staging_type") @db.VarChar(20)
 
   stageGroup          String?  @map("stage_group") @db.VarChar(20)
+  // Why a stage group that contradicts T/N/M was accepted
+  stageOverrideReason String?  @map("stage_override_reason") @db.Text
   tCategory           String?  @map("t_category") @db.VarChar(20)
   nCategory           String?  @map("n_category") @db.VarChar(20)
   mCategory           String?  @map("m_category") @db.VarChar(20)
@@ -147,11 +149,16 @@ model ChemoOrder {
 
   cancerDiagnosisId   String?  @map("cancer_diagnosis_id") @db.Uuid
   oncologyCarePlanId  String?  @map("oncology_care_plan_id") @db.Uuid
+  // Set when the order came from a treatment schedule day
+  treatmentPlanId     String?  @map("treatment_plan_id") @db.Uuid
 
   hepaticAdjustmentGrade String? @map("hepatic_adjustment_grade") @db.VarChar(10)
   renalAdjustmentGrade   String? @map("renal_adjustment_grade") @db.VarChar(10)
 
   doseAdjustments Json     @default("[]") @map("dose_adjustments")
+  // What is given on this cycle/day with calculated doses (same shape as treatment_days.items).
+  // Fixed once the order is approved; empty on orders created before this column existed.
+  items           Json     @default("[]")
   preChemoChecklist Json   @default("{}") @map("pre_chemo_checklist")
 
   status          String   @default("pending") @db.VarChar(30)
@@ -177,6 +184,7 @@ model ChemoOrder {
   @@index([tenantId, status])
   @@index([tenantId, cancerDiagnosisId])
   @@index([tenantId, oncologyCarePlanId])
+  @@index([tenantId, treatmentPlanId])
   @@map("chemo_orders")
   @@schema("plugin_oncology")
 }
@@ -258,6 +266,10 @@ model TreatmentDay {
   items            Json      @default("[]")
   chemoOrderId     String?   @map("chemo_order_id") @db.Uuid
   notes            String?   @db.Text
+  // Why, by whom and when the day was last held / skipped / cancelled by hand
+  statusReason     String?   @map("status_reason") @db.Text
+  statusChangedBy  String?   @map("status_changed_by") @db.Uuid
+  statusChangedAt  DateTime? @map("status_changed_at") @db.Timestamptz(6)
 
   createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -295,6 +307,8 @@ model TumorBoardCase {
 
   followUpActions       Json      @default("[]") @map("follow_up_actions")
   status                String    @default("scheduled") @db.VarChar(30)
+  // [{ from, to, reason, by, at }]
+  statusHistory         Json      @default("[]") @map("status_history")
 
   createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -409,7 +423,7 @@ model RadiationPrescription {
   id                 String    @id @default(uuid()) @db.Uuid
   tenantId           String    @map("tenant_id") @db.Uuid
   patientId          String    @map("patient_id") @db.Uuid
-  encounterId        String    @map("encounter_id") @db.Uuid
+  encounterId        String?   @map("encounter_id") @db.Uuid
   cancerProfileId    String?   @map("cancer_profile_id") @db.Uuid
   prescriptionNumber String?   @map("prescription_number") @db.VarChar(50)
   treatmentIntent    String?   @map("treatment_intent") @db.VarChar(50)
@@ -423,6 +437,8 @@ model RadiationPrescription {
   concurrentChemo    Boolean   @default(false) @map("concurrent_chemo")
   plannedStartDate   DateTime? @map("planned_start_date") @db.Date
   plannedEndDate     DateTime? @map("planned_end_date") @db.Date
+  // Which days fractions fall on: { pattern, everyNDays?, weekdays?, minGapHours?, holidays? }
+  schedulePattern    Json      @default("{}") @map("schedule_pattern")
   prescriptionNotes  String?   @map("prescription_notes") @db.Text
   prescribedBy       String?   @map("prescribed_by") @db.Uuid
   prescribedAt       DateTime? @map("prescribed_at") @db.Timestamptz(6)
@@ -513,6 +529,7 @@ model RadiationFraction {
   radiationTherapistId  String?   @map("radiation_therapist_id") @db.Uuid
   status                String    @default("SCHEDULED") @db.VarChar(50)
   interruptionReason    String?   @map("interruption_reason") @db.Text
+  doseVarianceReason    String?   @map("dose_variance_reason") @db.Text
   verificationCompleted Boolean   @default(false) @map("verification_completed")
   createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -560,6 +577,7 @@ model RadiationCompletionSummary {
   deliveredFractions     Int?      @map("delivered_fractions")
   interruptions          Boolean   @default(false)
   interruptionNotes      String?   @map("interruption_notes") @db.Text
+  earlyCompletionReason  String?   @map("early_completion_reason") @db.Text
   acuteToxicitySummary   String?   @map("acute_toxicity_summary") @db.Text
   responseAssessmentPlan String?   @map("response_assessment_plan") @db.Text
   followupPlan           String?   @map("followup_plan") @db.Text
@@ -596,6 +614,8 @@ model OncologyCarePlan {
   followUpSchedule      Json      @default("[]") @map("follow_up_schedule")
 
   status                String    @default("draft") @db.VarChar(30)
+  // [{ from, to, reason, by, at }]
+  statusHistory         Json      @default("[]") @map("status_history")
   startDate             DateTime? @map("start_date") @db.Date
   endDate               DateTime? @map("end_date") @db.Date
 
@@ -620,7 +640,8 @@ model OncologyCarePlan {
 
 // ─── Cancer Patient Clinical Timeline ─────────────────────────────────────────
 // Append-only event log. Auto-events are written by service methods after each
-// key clinical action. Manual (custom) events can be added and deleted by users.
+// key clinical action; when the source record changes the event is amended and
+// the earlier version is kept in metadata.history. Manual (custom) events can be added and deleted by users.
 // Auto-events are immutable — only source_entity = 'manual' rows can be deleted.
 
 model CancerTimelineEvent {

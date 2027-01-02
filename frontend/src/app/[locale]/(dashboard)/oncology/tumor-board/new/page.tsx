@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { CalendarDays, Gavel, Plus, Save, Stethoscope, Trash2, Users, UsersRound } from 'lucide-react';
+import { CalendarDays, Gavel, Save, Stethoscope, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -20,23 +20,10 @@ import {
   diagnosisFromCancerDiagnosis,
   patientFromSearch,
 } from '@/plugins/oncology/components/FormContextCards';
+import { AttendeeEditor, attendeePayload, emptyAttendee } from '@/plugins/oncology/components/AttendeeEditor';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { useCancerDiagnoses, useCreateTumorBoardCase } from '@/plugins/oncology/hooks/use-oncology';
-import type { CancerDiagnosis } from '@/plugins/oncology/types';
-
-
-const SPECIALTIES = [
-  'Medical Oncology', 'Surgical Oncology', 'Radiation Oncology',
-  'Pathology', 'Radiology', 'Palliative Care', 'Gynecologic Oncology',
-  'Hematology', 'Neurosurgery', 'Plastic Surgery', 'Other',
-];
-
-const ROLES = [
-  'Presenter', 'Chairperson', 'Surgeon', 'Medical Oncologist',
-  'Radiation Oncologist', 'Pathologist', 'Radiologist',
-  'Palliative Care Physician', 'Nurse Navigator', 'Other',
-];
-
-interface AttendeeRow { role: string; specialty: string }
+import type { CancerDiagnosis, TumorBoardAttendee } from '@/plugins/oncology/types';
 
 /** A patient picked in `PatientSearchSelect`; only its id is read here. */
 type SelectedPatient = { id: string } & Record<string, unknown>;
@@ -58,7 +45,7 @@ export default function NewTumorBoardPage() {
   const [pathologyReport, setPathologyReport] = useState('');
   const [molecularProfile, setMolecularProfile] = useState('');
   const [mdtRecommendation, setMdtRecommendation] = useState('');
-  const [attendees, setAttendees] = useState<AttendeeRow[]>([{ role: '', specialty: '' }]);
+  const [attendees, setAttendees] = useState<TumorBoardAttendee[]>([emptyAttendee()]);
 
   const { data: diagnosesData, isLoading: diagnosesLoading } = useCancerDiagnoses(
     selectedPatient ? { patientId: selectedPatient.id, clinicalStatus: 'active' } : undefined,
@@ -74,19 +61,16 @@ export default function NewTumorBoardPage() {
   }, [diagnosesLoading, diagnoses.length, cancerDiagnosisId]);
 
   const createCase = useCreateTumorBoardCase();
-  const isValid = cancerDiagnosisId && meetingDate;
+  /** What a completed case must record. */
+  const missingDecision = [!treatmentIntent && 'treatment intent', !reviewOutcome && 'outcome', !mdtRecommendation.trim() && 'recommendation'].filter(Boolean);
+  const isValid = cancerDiagnosisId && meetingDate && (status !== 'completed' || !missingDecision.length);
 
   const handleSelectPatient = (p: SelectedPatient) => { setSelectedPatient(p); setCancerDiagnosisId(''); };
   const handleClearPatient = () => { setSelectedPatient(null); setCancerDiagnosisId(''); };
 
-  const addAttendee = () => setAttendees((p) => [...p, { role: '', specialty: '' }]);
-  const removeAttendee = (i: number) => setAttendees((p) => p.filter((_, idx) => idx !== i));
-  const updateAttendee = (i: number, field: keyof AttendeeRow, v: string) =>
-    setAttendees((p) => p.map((a, idx) => idx === i ? { ...a, [field]: v } : a));
-
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await createCase.mutateAsync({
+    createCase.mutate({
       cancerDiagnosisId, meetingDate, status,
       treatmentIntent: treatmentIntent || undefined,
       reviewOutcome: reviewOutcome || undefined,
@@ -95,9 +79,8 @@ export default function NewTumorBoardPage() {
       pathologyReport: pathologyReport || undefined,
       molecularProfile: molecularProfile || undefined,
       mdtRecommendation: mdtRecommendation || undefined,
-      attendees: attendees.filter((a) => a.role || a.specialty),
-    } as Record<string, unknown>);
-    back();
+      attendees: attendeePayload(attendees),
+    } as Record<string, unknown>, { onSuccess: back });
   };
 
   return (
@@ -155,43 +138,7 @@ export default function NewTumorBoardPage() {
               </div>
             </FormSection>
 
-            <FormSection
-              icon={UsersRound}
-              title="Attendees"
-              description="Who sits on the board for this case, by role and specialty"
-              contentClassName="space-y-3"
-              actions={
-                <Button type="button" variant="ghost" size="sm" onClick={addAttendee}>
-                  <Plus className="h-4 w-4 mr-1" />Add
-                </Button>
-              }
-            >
-              {attendees.map((attendee, i) => (
-                <div key={i} className="flex gap-2 items-center">
-                  <div className="flex-1 grid grid-cols-2 gap-2">
-                    <Select value={attendee.role || '__none'} onValueChange={(v) => updateAttendee(i, 'role', v === '__none' ? '' : v)}>
-                      <SelectTrigger className="h-9" aria-label={`Attendee ${i + 1} role`}><SelectValue placeholder="Role" /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none">— Role —</SelectItem>
-                        {ROLES.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                    <Select value={attendee.specialty || '__none'} onValueChange={(v) => updateAttendee(i, 'specialty', v === '__none' ? '' : v)}>
-                      <SelectTrigger className="h-9" aria-label={`Attendee ${i + 1} specialty`}><SelectValue placeholder="Specialty" /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none">— Specialty —</SelectItem>
-                        {SPECIALTIES.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {attendees.length > 1 && (
-                    <Button type="button" variant="ghost" size="sm" className="h-9 w-9 p-0 text-muted-foreground hover:text-destructive" onClick={() => removeAttendee(i)} aria-label={`Remove attendee ${i + 1}`}>
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </FormSection>
+            <AttendeeEditor rows={attendees} onChange={setAttendees} />
 
             <FormSection icon={Stethoscope} title="Clinical Information" description="Summary, imaging, pathology and molecular findings for the board">
               <FormField id="clinicalSummary" label="Clinical Summary">
@@ -209,6 +156,9 @@ export default function NewTumorBoardPage() {
             </FormSection>
 
             <FormSection icon={Gavel} title="MDT Decision" description="The board's treatment intent, outcome and recommendation">
+          {status === 'completed' && missingDecision.length > 0 && (
+            <p role="alert" className="text-sm text-destructive">Record the {missingDecision.join(', ')} to complete the case.</p>
+          )}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <FormField id="treatmentIntent" label="Treatment Intent">
                   <Select value={treatmentIntent || '__none'} onValueChange={(v) => setTreatmentIntent(v === '__none' ? '' : v)}>
@@ -242,7 +192,8 @@ export default function NewTumorBoardPage() {
               </FormField>
             </FormSection>
 
-            <FormActions onCancel={back} busy={createCase.isPending}>
+            <FormError error={createCase.error} fallback="The case could not be saved. Try again." />
+        <FormActions onCancel={back} busy={createCase.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createCase.isPending} className="gap-2">
                 <Save className="h-4 w-4" />
                 {createCase.isPending ? 'Saving...' : 'Schedule Case'}

@@ -4,7 +4,7 @@ import type {
   OncologyCancerType, OncologyPrimarySite, OncologyCancerTypeSiteMapping, OncologyHistology,
   RadiationPrescription, RadiationSimulation, RadiationTreatmentPlan, OncologyLabPoint,
   RadiationFraction, RadiationOnTreatmentReview, RadiationCompletionSummary,
-  CancerTimelineEvent, OncologyPage, RegistryCandidate, RegistryCandidateSourceType, TreatmentPlan, TreatmentPlanSummary, WorklistDay, OncologyDashboard, OncologyPopulationHealth,
+  CancerTimelineEvent, DoseAdjustment, OncologyPage, TreatmentItem, RegistryCandidate, RegistryCandidateSourceType, TreatmentPlan, TreatmentPlanSummary, WorklistDay, OncologyDashboard, OncologyPopulationHealth,
 } from '../types';
 
 const BASE_URL = '/plugins/oncology';
@@ -85,12 +85,12 @@ export const oncologyService = {
     return data.data;
   },
 
-  async createStaging(staging: Partial<TumorStaging>): Promise<TumorStaging> {
+  async createStaging(staging: Record<string, unknown>): Promise<TumorStaging> {
     const { data } = await clinicalClient.post(`${BASE_URL}/staging`, staging);
     return data.data;
   },
 
-  async updateStaging(id: string, staging: Partial<TumorStaging>): Promise<TumorStaging> {
+  async updateStaging(id: string, staging: Record<string, unknown>): Promise<TumorStaging> {
     const { data } = await clinicalClient.put(`${BASE_URL}/staging/${id}`, staging);
     return data.data;
   },
@@ -111,8 +111,14 @@ export const oncologyService = {
     return data.data;
   },
 
-  async updateTumorBoardCase(id: string, boardCase: Partial<TumorBoardCase>): Promise<TumorBoardCase> {
+  async updateTumorBoardCase(id: string, boardCase: Record<string, unknown>): Promise<TumorBoardCase> {
     const { data } = await clinicalClient.put(`${BASE_URL}/tumor-board/${id}`, boardCase);
+    return data.data;
+  },
+
+  /** Unlocks a completed case (completed → in_review); the reason is kept on the case. */
+  async reopenTumorBoardCase(id: string, reason: string): Promise<TumorBoardCase> {
+    const { data } = await clinicalClient.post(`${BASE_URL}/tumor-board/${id}/reopen`, { reason });
     return data.data;
   },
 
@@ -132,7 +138,7 @@ export const oncologyService = {
     return data.data;
   },
 
-  async updateCarePlan(id: string, plan: Partial<OncologyCarePlan>): Promise<OncologyCarePlan> {
+  async updateCarePlan(id: string, plan: Record<string, unknown>): Promise<OncologyCarePlan> {
     const { data } = await clinicalClient.put(`${BASE_URL}/care-plans/${id}`, plan);
     return data.data;
   },
@@ -182,6 +188,15 @@ export const oncologyService = {
 
   async getChemoOrder(id: string): Promise<ChemoOrder> {
     const { data } = await clinicalClient.get(`${BASE_URL}/orders/${id}`);
+    return data.data;
+  },
+
+  /** Doses for a cycle and day, calculated by the server; nothing is saved. */
+  async previewChemoOrder(body: {
+    protocolId: string; cycleNumber: number; dayNumber: number; height?: number; weight?: number; bsa?: number;
+    creatinineClearance?: number; doseAdjustments?: DoseAdjustment[];
+  }): Promise<{ items: TreatmentItem[]; bsa: number | null; problems: string[] }> {
+    const { data } = await clinicalClient.post(`${BASE_URL}/orders/preview`, body);
     return data.data;
   },
 
@@ -395,6 +410,12 @@ export const oncologyService = {
     return data.data;
   },
 
+  async missFraction(id: string, body: { reason: string; makeUp: 'append' | 'date' | 'none'; date?: string }):
+  Promise<{ fraction: RadiationFraction; replacement: RadiationFraction | null; plannedEndDate: string | null }> {
+    const { data } = await clinicalClient.post(`${BASE_URL}/radiation/fractions/${id}/miss`, body);
+    return data.data;
+  },
+
   async listOnTreatmentReviews(prescriptionId: string): Promise<{ data: RadiationOnTreatmentReview[] }> {
     const { data } = await clinicalClient.get(`${BASE_URL}/radiation/prescriptions/${prescriptionId}/reviews`);
     return data;
@@ -459,7 +480,8 @@ export const oncologyService = {
   },
 
   async updateTreatmentPlan(id: string, body: {
-    status?: string; notes?: string; heightCm?: number; weightKg?: number; creatinineClearance?: number;
+    /** Hold and cancel need `statusReason`. */
+    status?: string; statusReason?: string; notes?: string; heightCm?: number; weightKg?: number; creatinineClearance?: number;
   }): Promise<TreatmentPlan> {
     const { data } = await clinicalClient.put(`${BASE_URL}/treatment-plans/${id}`, body);
     return data.data;
@@ -480,7 +502,7 @@ export const oncologyService = {
     return data;
   },
 
-  async updateTreatmentDay(id: string, body: { status?: string; notes?: string }): Promise<TreatmentPlan> {
+  async updateTreatmentDay(id: string, body: { status?: string; reason?: string; notes?: string }): Promise<TreatmentPlan> {
     const { data } = await clinicalClient.put(`${BASE_URL}/treatment-days/${id}`, body);
     return data.data;
   },

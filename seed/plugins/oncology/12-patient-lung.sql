@@ -119,7 +119,7 @@ INSERT INTO plugin_oncology.tumor_staging (
   notes, created_at, updated_at
 ) VALUES (
   uuid_from_text('staging-rashid-clinical'),'11111111-1111-1111-1111-111111111111',uuid_from_text('diagnosis-rashid'),uuid_from_text('patient-rashid-al-suwaidi'),uuid_from_text('encounter-rashid-04'),'23ef067c-d352-5415-945b-9b802d20bc3c',
-  'AJCC','8th','clinical','IV','cT2b','cN2','cM1b','Right upper lobe','G3','Adenocarcinoma','2024-02-01','active','Clinical staging by PET-CT: solitary liver metastasis, mediastinal nodal involvement.',NOW(),NOW()
+  'AJCC TNM','8th','clinical','IV','2b','2','1b','Right upper lobe','G3','Adenocarcinoma','2024-02-01','active','Clinical staging by PET-CT: solitary liver metastasis, mediastinal nodal involvement.',NOW(),NOW()
 );
 
 INSERT INTO plugin_oncology.oncology_care_plans (
@@ -307,7 +307,7 @@ VALUES
    'cancer_diagnosis', uuid_from_text('diagnosis-rashid'), jsonb_build_object('cancerType','NSCLC','primarySite','Right upper lobe','clinicalStatus','active','metastaticStatus','distant'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-rashid-al-suwaidi'), uuid_from_text('diagnosis-rashid'), 'staging', TIMESTAMPTZ '2024-02-01 10:00+00',
    'Clinical staging — cT2b N2 M1b (Stage IV)', 'AJCC 8th ed. clinical stage IV: solitary liver metastasis, mediastinal nodal involvement on PET-CT.',
-   'tumor_staging', uuid_from_text('staging-rashid-clinical'), jsonb_build_object('stagingSystem','AJCC8','stageGroup','IV','tCategory','cT2b','nCategory','N2','mCategory','M1b'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
+   'tumor_staging', uuid_from_text('staging-rashid-clinical'), jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','IV','tCategory','2b','nCategory','2','mCategory','1b'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-rashid-al-suwaidi'), uuid_from_text('diagnosis-rashid'), 'care_plan_created', TIMESTAMPTZ '2024-02-08 10:00+00',
    'Care plan CP-2024-0201 created', 'Palliative-intent plan: first-line cisplatin + pemetrexed for 6 cycles.',
    'oncology_care_plan', uuid_from_text('careplan-rashid'), jsonb_build_object('planNumber','CP-2024-0201','treatmentIntent','palliative'), 'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),

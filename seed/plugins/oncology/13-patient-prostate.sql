@@ -120,7 +120,7 @@ INSERT INTO plugin_oncology.tumor_staging (
   notes, created_at, updated_at
 ) VALUES (
   uuid_from_text('staging-khalid-clinical'),'11111111-1111-1111-1111-111111111111',uuid_from_text('diagnosis-khalid'),uuid_from_text('patient-khalid-al-falasi'),uuid_from_text('encounter-khalid-03'),'23ef067c-d352-5415-945b-9b802d20bc3c',
-  'AJCC','8th','clinical','II','cT2a','cN0','cM0','Prostate','Grade Group 2','Acinar adenocarcinoma','2024-03-25','active','Clinical staging by multiparametric MRI: organ-confined disease, no nodal or distant spread.',NOW(),NOW()
+  'AJCC TNM','8th','clinical','II','2a','0','0','Prostate','Grade Group 2','Acinar adenocarcinoma','2024-03-25','active','Clinical staging by multiparametric MRI: organ-confined disease, no nodal or distant spread.',NOW(),NOW()
 );
 
 INSERT INTO plugin_oncology.oncology_care_plans (
@@ -342,7 +342,7 @@ VALUES
    'cancer_diagnosis', uuid_from_text('diagnosis-khalid'), jsonb_build_object('cancerType','Prostate','primarySite','Prostate','clinicalStatus','active','metastaticStatus','none'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-khalid-al-falasi'), uuid_from_text('diagnosis-khalid'), 'staging', TIMESTAMPTZ '2024-03-25 12:00+00',
    'Clinical staging — cT2a N0 M0 (Stage II)', 'AJCC 8th ed. clinical stage II based on multiparametric MRI.',
-   'tumor_staging', uuid_from_text('staging-khalid-clinical'), jsonb_build_object('stagingSystem','AJCC8','stageGroup','II','tCategory','cT2a','nCategory','N0','mCategory','M0'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
+   'tumor_staging', uuid_from_text('staging-khalid-clinical'), jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','II','tCategory','2a','nCategory','0','mCategory','0'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-khalid-al-falasi'), uuid_from_text('diagnosis-khalid'), 'care_plan_created', TIMESTAMPTZ '2024-04-02 10:00+00',
    'Care plan CP-2024-0301 created', 'Curative-intent plan: definitive IMRT with short-course ADT.',
    'oncology_care_plan', uuid_from_text('careplan-khalid'), jsonb_build_object('planNumber','CP-2024-0301','treatmentIntent','curative'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
