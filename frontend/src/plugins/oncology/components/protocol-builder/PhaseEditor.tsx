@@ -13,6 +13,7 @@ import {
 import { cn } from '@/lib/utils';
 import type { ProtocolPhase, ProtocolPhaseDrug, ProtocolDrugOverride } from '@/plugins/oncology/types';
 import { emptyPhaseDrug, formatNumberList } from '@/plugins/oncology/lib/protocol-phases';
+import { DOSES_PER_DAY, formulaForUnit, parseDoseUnit } from '@/plugins/oncology/lib/dosing';
 import { NumberListInput } from './NumberListInput';
 import { phaseAccent } from './phase-colors';
 
@@ -26,6 +27,9 @@ interface Props {
   onDuplicate: () => void;
   onRemove: () => void;
 }
+
+const UNITS = ['mg/m²', 'mg/kg', 'mg', 'mcg/m²', 'mcg/kg', 'mcg', 'g/m²', 'g', 'units/m²', 'units/kg', 'units', 'AUC'];
+const FORMULA_LABEL = { bsa: 'By BSA', weight: 'By weight', fixed: 'Flat dose', auc: 'AUC' };
 
 const num = (v: string) => (v === '' ? undefined : parseFloat(v));
 
@@ -66,7 +70,7 @@ export function PhaseEditor({ phase, index, count, startCycle, onChange, onMove,
       <div className="p-4 space-y-2">
         <div className="grid grid-cols-12 gap-2 text-xs font-medium text-muted-foreground px-1">
           <span className="col-span-3">Drug</span><span>Dose</span><span>Unit</span><span>Route</span>
-          <span className="col-span-2">Days (e.g. 1, 8)</span><span>Formula</span><span>Infusion (min)</span><span />
+          <span className="col-span-2">Days (e.g. 1, 8)</span><span>Calculated</span><span>Infusion (min)</span><span />
         </div>
         {phase.drugs.map((drug, i) => (
           <DrugLine
@@ -108,17 +112,17 @@ function DrugLine({ drug, phaseCycles, startCycle, canRemove, onChange, onRemove
     });
   const setOverride = (i: number, patch: Partial<ProtocolDrugOverride>) =>
     onChange({ overrides: overrides.map((o, idx) => (idx === i ? { ...o, ...patch } : o)) });
-  const extras = overrides.length + levels.length;
+  const extras = overrides.length + levels.length + ((drug.dosesPerDay ?? 1) > 1 ? 1 : 0);
 
   return (
     <div className="rounded-md border border-transparent hover:border-border">
       <div className="grid grid-cols-12 gap-2 items-center">
         <Input className="h-8 col-span-3" placeholder="Drug name" aria-label="Drug name" value={drug.drug} onChange={(e) => onChange({ drug: e.target.value })} />
         <Input className="h-8" type="number" min={0} value={drug.dose || ''} onChange={(e) => onChange({ dose: parseFloat(e.target.value) || 0 })} aria-label="Dose" />
-        <Select value={drug.unit} onValueChange={(v) => onChange({ unit: v })}>
-          <SelectTrigger className="h-8"><SelectValue /></SelectTrigger>
+        <Select value={drug.unit} onValueChange={(v) => onChange({ unit: v, doseFormula: formulaForUnit(v) ?? drug.doseFormula })}>
+          <SelectTrigger className="h-8" aria-label="Unit"><SelectValue /></SelectTrigger>
           <SelectContent>
-            {['mg/m²', 'mg/kg', 'mg', 'units/m²', 'AUC'].map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}
+            {(UNITS.includes(drug.unit) ? UNITS : [drug.unit, ...UNITS]).map((u) => <SelectItem key={u} value={u}>{u}</SelectItem>)}
           </SelectContent>
         </Select>
         <Select value={drug.route} onValueChange={(v) => onChange({ route: v })}>
@@ -128,15 +132,7 @@ function DrugLine({ drug, phaseCycles, startCycle, canRemove, onChange, onRemove
           </SelectContent>
         </Select>
         <NumberListInput className="h-8 col-span-2" value={drug.days} onChange={(days) => onChange({ days })} placeholder="1" aria-label="Days" />
-        <Select value={drug.doseFormula} onValueChange={(v) => onChange({ doseFormula: v as ProtocolPhaseDrug['doseFormula'] })}>
-          <SelectTrigger className="h-8"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="bsa">BSA</SelectItem>
-            <SelectItem value="weight">Weight</SelectItem>
-            <SelectItem value="fixed">Fixed</SelectItem>
-            <SelectItem value="auc">AUC</SelectItem>
-          </SelectContent>
-        </Select>
+        <span className="text-xs text-muted-foreground">{FORMULA_LABEL[formulaForUnit(drug.unit) ?? drug.doseFormula]}</span>
         <Input className="h-8" type="number" min={0} placeholder="—" value={drug.infusionDurationMin ?? ''} onChange={(e) => onChange({ infusionDurationMin: parseInt(e.target.value, 10) || undefined })} aria-label="Infusion minutes" />
         <div className="flex gap-1 items-center justify-end">
           <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
@@ -153,13 +149,22 @@ function DrugLine({ drug, phaseCycles, startCycle, canRemove, onChange, onRemove
 
       {open && (
         <div className="mt-2 mb-3 ml-2 space-y-4 rounded-md bg-muted/40 p-3">
-          <div className="grid grid-cols-4 gap-3">
+          <div className="grid grid-cols-5 gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs">Doses per day</Label>
+              <Select value={String(drug.dosesPerDay ?? 1)} onValueChange={(v) => onChange({ dosesPerDay: Number(v) > 1 ? Number(v) : undefined })}>
+                <SelectTrigger className="h-8" aria-label="Doses per day"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {DOSES_PER_DAY.map((n) => <SelectItem key={n} value={String(n)}>{n === 1 ? "Once" : n === 2 ? "Twice" : `${n} times`}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
             <div className="space-y-1">
               <Label className="text-xs">Diluent</Label>
               <Input className="h-8" value={drug.diluent ?? ''} onChange={(e) => onChange({ diluent: e.target.value || undefined })} placeholder="e.g. NS 500 mL" />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs">Max dose (mg)</Label>
+              <Label className="text-xs">Max per dose ({parseDoseUnit(drug.unit)?.outUnit ?? 'mg'})</Label>
               <Input className="h-8" type="number" min={0} value={drug.maxDose ?? ''} onChange={(e) => onChange({ maxDose: num(e.target.value) })} placeholder="No cap" />
             </div>
             <div className="space-y-1">
@@ -193,7 +198,7 @@ function DrugLine({ drug, phaseCycles, startCycle, canRemove, onChange, onRemove
               <div key={i} className="grid grid-cols-12 gap-2 items-center">
                 <div className="col-span-2">
                   <NumberListInput className="h-8" value={o.cycles} onChange={(cycles) => setOverride(i, { cycles })} placeholder="1" aria-label="Phase cycles" />
-                  {o.cycles.length > 0 && (
+                  {o.cycles.length > 0 && !o.cycles.some(Number.isNaN) && (
                     <p className="text-[10px] text-muted-foreground mt-0.5 font-mono">= C{formatNumberList(o.cycles.map((c) => c + startCycle - 1))}</p>
                   )}
                 </div>

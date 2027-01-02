@@ -14,13 +14,17 @@ import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FIELD_CONTROL, FormActions, FormField, FormSection } from '@/components/forms/form-layout';
 import { DiagnosisContextCard, PatientContextCard } from '@/plugins/oncology/components/FormContextCards';
-import { LoadingState } from '@/plugins/oncology/components/shared';
+import { CarePlanStatusBar } from '@/plugins/oncology/components/CarePlanStatusBar';
+import { FormError, LoadingState } from '@/plugins/oncology/components/shared';
 import { useOncologyCarePlan, PICKER_LIMIT, useProtocols, useUpdateOncologyCarePlan } from '@/plugins/oncology/hooks/use-oncology';
+import { formatDayMonthYear } from '@/plugins/oncology/lib/treatment-day';
 import type { ChemoProtocol } from '@/plugins/oncology/types';
 import {
   ModalityPlanEditor,
   deriveOverallSchedule,
   emptyModalityRow,
+  modalityErrors,
+  overallDates,
   fromPlannedModalities,
   toPlannedModalitiesPayload,
   type ModalityFormRow,
@@ -36,7 +40,6 @@ export default function EditCarePlanPage() {
 
   const [treatmentIntent, setTreatmentIntent] = useState('');
   const [subspecialty, setSubspecialty] = useState('');
-  const [status, setStatus] = useState('draft');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [notes, setNotes] = useState('');
@@ -46,7 +49,6 @@ export default function EditCarePlanPage() {
     if (carePlan) {
       setTreatmentIntent(carePlan.treatment_intent ?? '');
       setSubspecialty(carePlan.oncology_subspecialty ?? '');
-      setStatus(carePlan.status ?? 'draft');
       setStartDate(carePlan.start_date?.substring(0, 10) ?? '');
       setEndDate(carePlan.end_date?.substring(0, 10) ?? '');
       setNotes(carePlan.notes ?? '');
@@ -61,24 +63,34 @@ export default function EditCarePlanPage() {
   });
   const protocols: ChemoProtocol[] = protocolsData?.data ?? [];
 
-  const isValid = treatmentIntent;
+  const overall = overallDates(modalities);
+  const planErrors = [
+    ...modalityErrors(modalities, protocols),
+    ...(!overall.start && startDate && endDate && endDate < startDate ? ['The plan ends before it starts'] : []),
+  ];
+  const isValid = treatmentIntent && !planErrors.length;
+  const closed = ['completed', 'cancelled', 'revised'].includes(carePlan?.status ?? '');
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await updatePlan.mutateAsync({
-      id: params.id,
-      data: {
-        treatmentIntent,
-        oncologySubspecialty: subspecialty || undefined,
-        status,
-        plannedModalities: toPlannedModalitiesPayload(modalities, protocols),
-        ...deriveOverallSchedule(modalities),
-        startDate: startDate || undefined,
-        endDate: endDate || undefined,
-        notes: notes || undefined,
+    const { plannedCycles, cycleDurationDays } = deriveOverallSchedule(modalities);
+    updatePlan.mutate(
+      {
+        id: params.id,
+        data: closed ? { notes: notes || null } : {
+          treatmentIntent,
+          // Emptied fields go as null so they are cleared
+          oncologySubspecialty: subspecialty || null,
+          plannedModalities: toPlannedModalitiesPayload(modalities, protocols),
+          plannedCycles: plannedCycles ?? null,
+          cycleDurationDays: cycleDurationDays ?? null,
+          startDate: startDate || null,
+          endDate: endDate || null,
+          notes: notes || null,
+        },
       },
-    });
-    back();
+      { onSuccess: back },
+    );
   };
 
   const header = (
@@ -134,7 +146,11 @@ export default function EditCarePlanPage() {
         </div>
       )}
 
+      {carePlan && <CarePlanStatusBar carePlan={carePlan} />}
+
       <div className="space-y-6">
+        {/* A closed plan is read-only except for its notes */}
+        <fieldset disabled={closed} className="space-y-6">
         <FormSection icon={ClipboardList} title="Treatment Plan" description="Intent of treatment and the treating subspecialty">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <FormField id="treatmentIntent" label="Treatment Intent" required>
@@ -178,36 +194,34 @@ export default function EditCarePlanPage() {
           </CardContent>
         </Card>
 
-        <FormSection icon={CalendarRange} title="Overall Schedule" description="Start and end of the whole care plan">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <FormField id="startDate" label="Start Date">
-              <Input id="startDate" type="date" className={FIELD_CONTROL} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-            </FormField>
-            <FormField id="endDate" label="End Date">
-              <Input id="endDate" type="date" className={FIELD_CONTROL} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
-            </FormField>
-          </div>
-        </FormSection>
+        <FormSection icon={CalendarRange} title="Overall Schedule" description="Follows the dates of the modalities above">
+              {overall.start || overall.end ? (
+                <p className="text-sm">
+                  {overall.start ? formatDayMonthYear(overall.start) : 'Start not set'} to {overall.end ? formatDayMonthYear(overall.end) : 'end not set'}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <FormField id="startDate" label="Start Date">
+                    <Input id="startDate" type="date" className={FIELD_CONTROL} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                  </FormField>
+                  <FormField id="endDate" label="End Date">
+                    <Input id="endDate" type="date" min={startDate || undefined} className={FIELD_CONTROL} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                  </FormField>
+                </div>
+              )}
+            </FormSection>
 
-        <FormSection icon={Layers} title="Status & Notes" description="Where the plan stands, with any rationale or instructions">
-          <FormField id="status" label="Plan Status">
-            <Select value={status} onValueChange={setStatus}>
-              <SelectTrigger id="status"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="draft">Draft</SelectItem>
-                <SelectItem value="active">Active</SelectItem>
-                <SelectItem value="on_hold">On Hold</SelectItem>
-                <SelectItem value="completed">Completed</SelectItem>
-                <SelectItem value="cancelled">Cancelled</SelectItem>
-              </SelectContent>
-            </Select>
-          </FormField>
+        </fieldset>
+
+        <FormSection icon={Layers} title="Notes" description="Rationale or instructions for the team">
           <FormField id="notes" label="Notes">
             <Textarea id="notes" className="min-h-[80px]" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </FormField>
         </FormSection>
 
-        <FormActions onCancel={back} busy={updatePlan.isPending}>
+        {planErrors.length > 0 && <p role="alert" className="text-sm text-destructive">{planErrors.join('. ')}.</p>}
+            <FormError error={updatePlan.error} fallback="The care plan could not be saved. Try again." />
+            <FormActions onCancel={back} busy={updatePlan.isPending}>
           <Button onClick={handleSubmit} disabled={!isValid || updatePlan.isPending} className="gap-2">
             <Save className="h-4 w-4" />
             {updatePlan.isPending ? 'Saving...' : 'Save Changes'}

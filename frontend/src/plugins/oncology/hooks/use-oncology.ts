@@ -249,6 +249,14 @@ export function useUpdateTumorBoardCase() {
   });
 }
 
+export function useReopenTumorBoardCase() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason: string }) => oncologyService.reopenTumorBoardCase(id, reason),
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: oncologyKeys.tumorBoard() }); },
+  });
+}
+
 // Oncology Care Plans
 export function useOncologyCarePlans(params?: { patientId?: string; status?: string; treatmentIntent?: string; cancerDiagnosisId?: string; search?: string } & Paging) {
   return useQuery({
@@ -353,6 +361,16 @@ export function useChemoOrder(id: string) {
     queryKey: oncologyKeys.orderDetail(id),
     queryFn: () => oncologyService.getChemoOrder(id),
     enabled: !!id,
+  });
+}
+
+/** Server-calculated doses for a new order; off until a protocol, cycle and day are chosen. */
+export function useChemoOrderPreview(body: Parameters<typeof oncologyService.previewChemoOrder>[0] | null) {
+  return useQuery({
+    queryKey: [...oncologyKeys.orders(), 'preview', body],
+    queryFn: () => oncologyService.previewChemoOrder(body!),
+    enabled: !!body,
+    retry: false,
   });
 }
 
@@ -644,7 +662,7 @@ export function useApproveRadiationPrescription() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: oncologyService.approveRadiationPrescription,
-    onSuccess: (_data, id) => queryClient.invalidateQueries({ queryKey: radiationKeys.prescriptionDetail(id) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.prescriptions() }),
   });
 }
 
@@ -652,7 +670,7 @@ export function useActivateRadiationPrescription() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: oncologyService.activateRadiationPrescription,
-    onSuccess: (_data, id) => queryClient.invalidateQueries({ queryKey: radiationKeys.prescriptionDetail(id) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.prescriptions() }),
   });
 }
 
@@ -706,10 +724,7 @@ export function useApproveRadiationPlan() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: oncologyService.approveRadiationPlan,
-    onSuccess: (_data, id) => {
-      queryClient.invalidateQueries({ queryKey: radiationKeys.planDetail(id) });
-      queryClient.invalidateQueries({ queryKey: radiationKeys.plans() });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
   });
 }
 
@@ -718,7 +733,7 @@ export function useUpdateRadiationPlan() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
       oncologyService.updateRadiationPlan(id, data),
-    onSuccess: (_data, { id }) => queryClient.invalidateQueries({ queryKey: radiationKeys.planDetail(id) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
   });
 }
 
@@ -735,7 +750,7 @@ export function useBulkCreateFractions() {
   return useMutation({
     mutationFn: ({ planId, data }: { planId: string; data: Record<string, unknown> }) =>
       oncologyService.bulkCreateFractions(planId, data),
-    onSuccess: (_data, { planId }) => queryClient.invalidateQueries({ queryKey: radiationKeys.fractions(planId) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
   });
 }
 
@@ -744,7 +759,8 @@ export function useDeliverFraction() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
       oncologyService.deliverFraction(id, data),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: [...radiationKeys.all, 'fractions'] }),
+    // Dates and totals on the prescription follow its fractions
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
   });
 }
 
@@ -753,7 +769,17 @@ export function useUpdateRadiationFraction() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
       oncologyService.updateRadiationFraction(id, data),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: [...radiationKeys.all, 'fractions'] }),
+    // Dates and totals on the prescription follow its fractions
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
+  });
+}
+
+export function useMissFraction() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, ...body }: { id: string } & Parameters<typeof oncologyService.missFraction>[1]) =>
+      oncologyService.missFraction(id, body),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: radiationKeys.all }),
   });
 }
 
@@ -787,9 +813,8 @@ export function useCreateCompletionSummary() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: oncologyService.createCompletionSummary,
-    onSuccess: (_data, vars) => {
-      queryClient.invalidateQueries({ queryKey: radiationKeys.completion(vars.prescriptionId as string) });
-      queryClient.invalidateQueries({ queryKey: radiationKeys.prescriptionDetail(vars.prescriptionId as string) });
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: radiationKeys.all });
     },
   });
 }
@@ -871,6 +896,8 @@ export function useTreatmentPlanActions(planId: string) {
   const onSuccess = (plan: Awaited<ReturnType<typeof oncologyService.getTreatmentPlan>>) => {
     queryClient.setQueryData(oncologyKeys.treatmentPlanDetail(planId), plan);
     queryClient.invalidateQueries({ queryKey: oncologyKeys.treatmentPlans() });
+    // Hold, cancel, delay and re-dosing reach the plan's orders too
+    queryClient.invalidateQueries({ queryKey: oncologyKeys.orders() });
   };
   return {
     update: useMutation({
@@ -888,7 +915,7 @@ export function useTreatmentPlanActions(planId: string) {
       onSuccess,
     }),
     updateDay: useMutation({
-      mutationFn: ({ dayId, ...body }: { dayId: string; status?: string; notes?: string }) =>
+      mutationFn: ({ dayId, ...body }: { dayId: string; status?: string; reason?: string; notes?: string }) =>
         oncologyService.updateTreatmentDay(dayId, body),
       onSuccess,
     }),
@@ -896,7 +923,6 @@ export function useTreatmentPlanActions(planId: string) {
       mutationFn: (dayId: string) => oncologyService.createOrderForTreatmentDay(dayId),
       onSuccess: (res) => {
         onSuccess(res.plan);
-        queryClient.invalidateQueries({ queryKey: oncologyKeys.orders() });
       },
     }),
   };

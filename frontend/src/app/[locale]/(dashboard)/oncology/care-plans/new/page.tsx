@@ -21,12 +21,16 @@ import {
   diagnosisFromCancerDiagnosis,
   patientFromSearch,
 } from '@/plugins/oncology/components/FormContextCards';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { useCancerDiagnoses, useCreateOncologyCarePlan, PICKER_LIMIT, useProtocols } from '@/plugins/oncology/hooks/use-oncology';
+import { formatDayMonthYear } from '@/plugins/oncology/lib/treatment-day';
 import type { CancerDiagnosis, ChemoProtocol } from '@/plugins/oncology/types';
 import {
   ModalityPlanEditor,
   deriveOverallSchedule,
   emptyModalityRow,
+  modalityErrors,
+  overallDates,
   toPlannedModalitiesPayload,
   type ModalityFormRow,
 } from '@/plugins/oncology/components/ModalityPlanEditor';
@@ -43,7 +47,6 @@ export default function NewCarePlanPage() {
   const [cancerDiagnosisId, setCancerDiagnosisId] = useState('');
   const [treatmentIntent, setTreatmentIntent] = useState('');
   const [subspecialty, setSubspecialty] = useState('');
-  const [status, setStatus] = useState('draft');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [notes, setNotes] = useState('');
@@ -70,18 +73,22 @@ export default function NewCarePlanPage() {
   const protocols: ChemoProtocol[] = protocolsData?.data ?? [];
 
   const createPlan = useCreateOncologyCarePlan();
-  const isValid = cancerDiagnosisId && treatmentIntent;
+  const overall = overallDates(modalities);
+  const planErrors = [
+    ...modalityErrors(modalities, protocols),
+    ...(!overall.start && startDate && endDate && endDate < startDate ? ['The plan ends before it starts'] : []),
+  ];
+  const isValid = cancerDiagnosisId && treatmentIntent && !planErrors.length;
 
   const handleSelectPatient = (p: SelectedPatient) => { setSelectedPatient(p); setCancerDiagnosisId(''); };
   const handleClearPatient = () => { setSelectedPatient(null); setCancerDiagnosisId(''); };
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await createPlan.mutateAsync({
+    createPlan.mutate({
       cancerDiagnosisId,
       treatmentIntent,
       oncologySubspecialty: subspecialty || undefined,
-      status,
       plannedModalities: toPlannedModalitiesPayload(modalities, protocols),
       ...deriveOverallSchedule(modalities),
       startDate: startDate || undefined,
@@ -89,15 +96,14 @@ export default function NewCarePlanPage() {
       notes: notes || undefined,
       milestones: [],
       followUpSchedule: [],
-    } as Parameters<typeof createPlan.mutateAsync>[0]);
-    back();
+    } as Parameters<typeof createPlan.mutate>[0], { onSuccess: back });
   };
 
   return (
     <div className="space-y-6 page-transition">
       <PageHeader
         title="Create Care Plan"
-        subtitle="Create a new oncology treatment care plan"
+        subtitle="Saved as a draft; it becomes active when a clinician approves it"
         icon={FileText}
         breadcrumb={
           <Breadcrumb items={[{ href: `/${params.locale}/oncology/care-plans`, label: 'Care Plans' }, { label: 'New' }]} />
@@ -172,30 +178,24 @@ export default function NewCarePlanPage() {
               </CardContent>
             </Card>
 
-            <FormSection icon={CalendarRange} title="Overall Schedule" description="Start and end of the whole care plan">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <FormField id="startDate" label="Start Date">
-                  <Input id="startDate" type="date" className={FIELD_CONTROL} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-                </FormField>
-                <FormField id="endDate" label="End Date">
-                  <Input id="endDate" type="date" className={FIELD_CONTROL} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
-                </FormField>
-              </div>
+            <FormSection icon={CalendarRange} title="Overall Schedule" description="Follows the dates of the modalities above">
+              {overall.start || overall.end ? (
+                <p className="text-sm">
+                  {overall.start ? formatDayMonthYear(overall.start) : 'Start not set'} to {overall.end ? formatDayMonthYear(overall.end) : 'end not set'}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <FormField id="startDate" label="Start Date">
+                    <Input id="startDate" type="date" className={FIELD_CONTROL} value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                  </FormField>
+                  <FormField id="endDate" label="End Date">
+                    <Input id="endDate" type="date" min={startDate || undefined} className={FIELD_CONTROL} value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                  </FormField>
+                </div>
+              )}
             </FormSection>
 
-            <FormSection icon={Layers} title="Status & Notes" description="Where the plan stands, with any rationale or instructions">
-              <FormField id="status" label="Plan Status">
-                <Select value={status} onValueChange={setStatus}>
-                  <SelectTrigger id="status"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="draft">Draft</SelectItem>
-                    <SelectItem value="active">Active</SelectItem>
-                    <SelectItem value="on_hold">On Hold</SelectItem>
-                    <SelectItem value="completed">Completed</SelectItem>
-                    <SelectItem value="cancelled">Cancelled</SelectItem>
-                  </SelectContent>
-                </Select>
-              </FormField>
+            <FormSection icon={Layers} title="Notes" description="Rationale or instructions for the team">
               <FormField id="notes" label="Notes">
                 <Textarea
                   id="notes"
@@ -207,6 +207,8 @@ export default function NewCarePlanPage() {
               </FormField>
             </FormSection>
 
+            {planErrors.length > 0 && <p role="alert" className="text-sm text-destructive">{planErrors.join('. ')}.</p>}
+            <FormError error={createPlan.error} fallback="The care plan could not be saved. Try again." />
             <FormActions onCancel={back} busy={createPlan.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createPlan.isPending} className="gap-2">
                 <Save className="h-4 w-4" />

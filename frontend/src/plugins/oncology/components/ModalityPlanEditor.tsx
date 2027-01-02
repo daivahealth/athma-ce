@@ -12,6 +12,8 @@ import {
 } from '@/components/ui/select';
 import { Plus, Trash2 } from 'lucide-react';
 import { PICKER_LIMIT, useProtocols } from '../hooks/use-oncology';
+import { DEFAULT_PATTERN, plannedEndDate, shiftDate } from '../lib/fraction-schedule';
+import { getProtocolPhases } from '../lib/protocol-phases';
 import type { ChemoProtocol, PlannedModality, TreatmentModality } from '../types';
 
 export interface ModalityFormRow {
@@ -20,6 +22,9 @@ export interface ModalityFormRow {
   status: 'planned' | 'in_progress' | 'completed' | 'cancelled';
   details: string;
   protocolId: string;
+  /** Kept with the row so a protocol retired since still shows, and is saved back. */
+  protocolCode: string;
+  protocolName: string;
   plannedCycles: string;
   cycleDurationDays: string;
   plannedFractions: string;
@@ -45,6 +50,8 @@ export function emptyModalityRow(sequence: number): ModalityFormRow {
     status: 'planned',
     details: '',
     protocolId: '',
+    protocolCode: '',
+    protocolName: '',
     plannedCycles: '',
     cycleDurationDays: '',
     plannedFractions: '',
@@ -61,6 +68,8 @@ export function fromPlannedModalities(modalities?: PlannedModality[]): ModalityF
     status: m.status,
     details: m.details ?? '',
     protocolId: m.protocolId ?? '',
+    protocolCode: m.protocolCode ?? '',
+    protocolName: m.protocolName ?? '',
     plannedCycles: m.plannedCycles?.toString() ?? '',
     cycleDurationDays: m.cycleDurationDays?.toString() ?? '',
     plannedFractions: m.plannedFractions?.toString() ?? '',
@@ -76,18 +85,16 @@ export function toPlannedModalitiesPayload(
   return rows
     .filter((m): m is ModalityFormRow & { modality: TreatmentModality } => !!m.modality)
     .map((m) => {
-      const protocol =
-        m.modality === 'chemotherapy' && m.protocolId
-          ? protocols.find((p) => p.id === m.protocolId)
-          : undefined;
+      const hasProtocol = m.modality === 'chemotherapy' && !!m.protocolId;
+      const protocol = hasProtocol ? protocols.find((p) => p.id === m.protocolId) : undefined;
       return {
         modality: m.modality,
         sequence: m.sequence,
         status: m.status,
         details: m.details || undefined,
-        protocolId: protocol?.id,
-        protocolCode: protocol?.code,
-        protocolName: protocol?.name,
+        protocolId: hasProtocol ? m.protocolId : undefined,
+        protocolCode: hasProtocol ? protocol?.code ?? (m.protocolCode || undefined) : undefined,
+        protocolName: hasProtocol ? protocol?.name ?? (m.protocolName || undefined) : undefined,
         plannedCycles: m.plannedCycles ? parseInt(m.plannedCycles, 10) : undefined,
         cycleDurationDays: m.cycleDurationDays ? parseInt(m.cycleDurationDays, 10) : undefined,
         plannedFractions: m.plannedFractions ? parseInt(m.plannedFractions, 10) : undefined,
@@ -107,6 +114,46 @@ export function deriveOverallSchedule(rows: ModalityFormRow[]): {
     plannedCycles: chemo?.plannedCycles ? parseInt(chemo.plannedCycles, 10) : undefined,
     cycleDurationDays: chemo?.cycleDurationDays ? parseInt(chemo.cycleDurationDays, 10) : undefined,
   };
+}
+
+/** When a modality ends, worked out from its start and its cycles or fractions; undefined when that is not known. */
+export function estimatedEndDate(row: ModalityFormRow, protocol?: ChemoProtocol): string | undefined {
+  if (!row.startDate) return undefined;
+  if (row.modality === 'radiation') {
+    const fractions = parseInt(row.plannedFractions, 10);
+    return fractions > 0 ? plannedEndDate(row.startDate, fractions, DEFAULT_PATTERN) : undefined;
+  }
+  const cycles = parseInt(row.plannedCycles, 10);
+  if (!(cycles > 0)) return undefined;
+  // Phases can have different cycle lengths, so add up the cycles actually planned
+  const lengths = protocol ? getProtocolPhases(protocol).flatMap((ph) => Array<number>(ph.cycles).fill(ph.cycleDurationDays)) : [];
+  const fallback = parseInt(row.cycleDurationDays, 10);
+  let days = 0;
+  for (let i = 0; i < cycles; i++) days += lengths[i] ?? fallback;
+  return days > 0 ? shiftDate(row.startDate, days - 1) : undefined;
+}
+
+/** What must be corrected before the plan can be saved. */
+export function modalityErrors(rows: ModalityFormRow[], protocols: ChemoProtocol[]): string[] {
+  return rows.flatMap((m) => {
+    if (!m.modality) return [];
+    const name = MODALITIES.find((x) => x.value === m.modality)?.label ?? m.modality;
+    const errors: string[] = [];
+    if (m.startDate && m.endDate && m.endDate < m.startDate) errors.push(`${name}: the end date is before the start date`);
+    const protocol = m.protocolId ? protocols.find((p) => p.id === m.protocolId) : undefined;
+    if (protocol && parseInt(m.plannedCycles, 10) > protocol.total_cycles) {
+      errors.push(`${name}: ${protocol.code} defines ${protocol.total_cycles} cycles, not ${m.plannedCycles}`);
+    }
+    return errors;
+  });
+}
+
+/** Start and end of the whole plan, from its modalities. */
+export function overallDates(rows: ModalityFormRow[]): { start?: string; end?: string } {
+  const live = rows.filter((m) => m.modality && m.status !== 'cancelled');
+  const starts = live.map((m) => m.startDate).filter(Boolean).sort();
+  const ends = live.flatMap((m) => [m.startDate, m.endDate]).filter(Boolean).sort();
+  return { start: starts[0], end: live.some((m) => m.endDate) ? ends.at(-1) : undefined };
 }
 
 const CYCLE_BASED: TreatmentModality[] = ['chemotherapy', 'immunotherapy', 'targeted', 'hormonal'];
@@ -131,12 +178,21 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
   const updateRow = (i: number, patch: Partial<ModalityFormRow>) =>
     onChange(rows.map((m, idx) => (idx === i ? { ...m, ...patch } : m)));
 
+  /** For fields the end date follows from; the end date can still be typed over afterwards. */
+  const updateSchedule = (i: number, patch: Partial<ModalityFormRow>) => {
+    const next = { ...rows[i]!, ...patch };
+    const end = estimatedEndDate(next, protocols.find((p) => p.id === next.protocolId));
+    updateRow(i, end ? { ...patch, endDate: end } : patch);
+  };
+
   const handleModalityChange = (i: number, value: string) => {
     const modality = (value === '__none' ? '' : value) as TreatmentModality | '';
     // Protocol and schedule fields are modality-specific — clear them on change
     updateRow(i, {
       modality,
       protocolId: '',
+      protocolCode: '',
+      protocolName: '',
       plannedCycles: '',
       cycleDurationDays: '',
       plannedFractions: '',
@@ -146,8 +202,10 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
   const handleProtocolChange = (i: number, value: string) => {
     const protocolId = value === '__none' ? '' : value;
     const protocol = protocols.find((p) => p.id === protocolId);
-    updateRow(i, {
+    updateSchedule(i, {
       protocolId,
+      protocolCode: protocol?.code ?? '',
+      protocolName: protocol?.name ?? '',
       // Default the schedule from the protocol; the user can still adjust
       plannedCycles: protocol ? protocol.total_cycles.toString() : rows[i].plannedCycles,
       cycleDurationDays: protocol ? protocol.cycle_duration_days.toString() : rows[i].cycleDurationDays,
@@ -225,6 +283,11 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none">— No protocol —</SelectItem>
+                    {m.protocolId && !selectedProtocol && (
+                      <SelectItem value={m.protocolId}>
+                        {[m.protocolCode, m.protocolName].filter(Boolean).join(' — ') || 'Selected protocol'} (not in the active list)
+                      </SelectItem>
+                    )}
                     {protocols.map((p) => (
                       <SelectItem key={p.id} value={p.id}>
                         {p.code} — {p.name}
@@ -255,9 +318,10 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
                       className="h-8 text-xs"
                       type="number"
                       min={1}
+                      max={selectedProtocol?.total_cycles}
                       placeholder="e.g. 6"
                       value={m.plannedCycles}
-                      onChange={(e) => updateRow(i, { plannedCycles: e.target.value })}
+                      onChange={(e) => updateSchedule(i, { plannedCycles: e.target.value })}
                     />
                   </div>
                   <div className="space-y-1">
@@ -268,7 +332,7 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
                       min={1}
                       placeholder="e.g. 21"
                       value={m.cycleDurationDays}
-                      onChange={(e) => updateRow(i, { cycleDurationDays: e.target.value })}
+                      onChange={(e) => updateSchedule(i, { cycleDurationDays: e.target.value })}
                     />
                   </div>
                 </>
@@ -282,7 +346,7 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
                     min={1}
                     placeholder="e.g. 30"
                     value={m.plannedFractions}
-                    onChange={(e) => updateRow(i, { plannedFractions: e.target.value })}
+                    onChange={(e) => updateSchedule(i, { plannedFractions: e.target.value })}
                   />
                 </div>
               )}
@@ -294,7 +358,7 @@ export function ModalityPlanEditor({ rows, onChange, cancerType }: ModalityPlanE
                       className="h-8 text-xs"
                       type="date"
                       value={m.startDate}
-                      onChange={(e) => updateRow(i, { startDate: e.target.value })}
+                      onChange={(e) => updateSchedule(i, { startDate: e.target.value })}
                     />
                   </div>
                   <div className="space-y-1">

@@ -99,7 +99,7 @@ export function RegimenMatrix({ phases, onChange }: Props) {
                           <span className="text-muted-foreground line-through">omit</span>
                         ) : (
                           <>
-                            <div className={cn('font-medium', r.overridden && 'text-amber-700 dark:text-amber-400')}>{r.dose} <span className="font-normal text-muted-foreground">{r.unit}</span></div>
+                            <div className={cn('font-medium', r.overridden && 'text-amber-700 dark:text-amber-400')}>{r.dose} <span className="font-normal text-muted-foreground">{r.unit}{(r.dosesPerDay ?? 1) > 1 ? ` ×${r.dosesPerDay}/day` : ''}</span></div>
                             <div className="text-muted-foreground font-mono">{formatDays(r.days)}</div>
                           </>
                         )}
@@ -201,7 +201,7 @@ function CellEditor({ title, unit, baseDose, baseDays, baseInfusion, current, on
               <RotateCcw className="h-3.5 w-3.5 mr-1" />Reset
             </Button>
           )}
-          <Button type="button" size="sm" className="h-8" onClick={save}>Apply</Button>
+          <Button type="button" size="sm" className="h-8" onClick={save} disabled={days.some(Number.isNaN)}>Apply</Button>
         </div>
       </div>
     </div>

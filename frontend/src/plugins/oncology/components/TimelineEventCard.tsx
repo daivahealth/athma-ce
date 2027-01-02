@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { CancerTimelineEvent } from '../types';
+import { cycleOf, dayOf } from '../lib/group-timeline';
 import { getEventCategoryStyle, getEventLabel } from '../lib/timeline-category';
 
 function MetadataChips({ event }: { event: CancerTimelineEvent }) {
@@ -41,6 +42,10 @@ function MetadataChips({ event }: { event: CancerTimelineEvent }) {
     if (m.interruptions) chips.push({ label: 'Interruptions', value: 'Yes', color: 'amber' });
     if (m.patientPosition) chips.push({ label: 'Position', value: String(m.patientPosition) });
     if (m.scanRegion) chips.push({ label: 'Region', value: String(m.scanRegion) });
+  }
+  if (event.event_type.startsWith('tumor_board')) {
+    if (m.treatmentIntent) chips.push({ label: 'Intent', value: String(m.treatmentIntent) });
+    if (m.reviewOutcome) chips.push({ label: 'Outcome', value: String(m.reviewOutcome).replace(/_/g, ' ') });
   }
   if (event.event_type.startsWith('care_plan')) {
     if (m.treatmentIntent) chips.push({ label: 'Intent', value: String(m.treatmentIntent) });
@@ -100,16 +105,28 @@ export function TimelineEventCard({
   const Icon = style.icon;
   const isManual = event.source_entity === 'manual';
 
+  const reason = typeof event.metadata?.reason === 'string' ? event.metadata.reason : undefined;
+  const recommendation = typeof event.metadata?.mdtRecommendation === 'string' ? event.metadata.mdtRecommendation : undefined;
+
   if (compact) {
+    const cycle = cycleOf(event);
+    const day = dayOf(event);
     return (
       <div className="group/row flex items-center justify-between gap-3 rounded-lg bg-background/60 border border-border/40 px-3 py-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <SessionStatusIcon event={event} />
           <span className="text-xs font-semibold text-foreground whitespace-nowrap">
-            {event.metadata?.dayNumber ? `Day ${event.metadata.dayNumber}` : getEventLabel(event.event_type)}
+            {cycle ? `Cycle ${cycle}${day ? ` Day ${day}` : ''}` : getEventLabel(event.event_type)}
           </span>
-          <span className="text-xs text-muted-foreground truncate">{formatDate(event.event_date)}</span>
+          <span className="text-xs text-muted-foreground truncate">
+            {cycle ? `${getEventLabel(event.event_type)} · ` : ''}{formatDate(event.event_date)}{reason ? ` · ${reason}` : ''}
+          </span>
         </div>
+        {deepLink && (
+          <Button variant="ghost" size="sm" className="ml-auto h-6 px-1.5 text-xs" onClick={onView}>
+            <ExternalLink className="h-3 w-3 mr-1" />View
+          </Button>
+        )}
         {isManual && (
           <Button
             variant="ghost" size="sm"
@@ -182,6 +199,8 @@ export function TimelineEventCard({
                 <p className="text-xs text-muted-foreground">{event.description}</p>
               </>
             )}
+
+            {recommendation && <p className="mt-2 text-sm text-foreground">{recommendation}</p>}
 
             <MetadataChips event={event} />
           </div>

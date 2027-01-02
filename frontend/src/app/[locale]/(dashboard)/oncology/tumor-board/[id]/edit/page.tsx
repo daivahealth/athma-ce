@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { CalendarDays, Gavel, Plus, Save, Stethoscope, Trash2, Users, UsersRound } from 'lucide-react';
+import { CalendarDays, Gavel, Lock, Save, Stethoscope, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -13,24 +13,12 @@ import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FIELD_CONTROL, FormActions, FormField, FormSection } from '@/components/forms/form-layout';
 import { DiagnosisContextCard, PatientContextCard, patientFromRecord } from '@/plugins/oncology/components/FormContextCards';
-import { LoadingState } from '@/plugins/oncology/components/shared';
-import { useTumorBoardCase, useUpdateTumorBoardCase } from '@/plugins/oncology/hooks/use-oncology';
-import { StaffSelect } from '@/plugins/oncology/components/StaffSelect';
-
-
-const SPECIALTIES = [
-  'Medical Oncology', 'Surgical Oncology', 'Radiation Oncology',
-  'Pathology', 'Radiology', 'Palliative Care', 'Gynecologic Oncology',
-  'Hematology', 'Neurosurgery', 'Plastic Surgery', 'Other',
-];
-
-const ROLES = [
-  'Presenter', 'Chairperson', 'Surgeon', 'Medical Oncologist',
-  'Radiation Oncologist', 'Pathologist', 'Radiologist',
-  'Palliative Care Physician', 'Nurse Navigator', 'Other',
-];
-
-interface AttendeeRow { staffId?: string; role: string; specialty: string }
+import { AttendeeEditor, attendeePayload, emptyAttendee } from '@/plugins/oncology/components/AttendeeEditor';
+import { ReasonDialog } from '@/plugins/oncology/components/ReasonDialog';
+import { FormError, LoadingState } from '@/plugins/oncology/components/shared';
+import { StatusHistory } from '@/plugins/oncology/components/StatusHistory';
+import type { TumorBoardAttendee } from '@/plugins/oncology/types';
+import { useTumorBoardCase, useReopenTumorBoardCase, useUpdateTumorBoardCase } from '@/plugins/oncology/hooks/use-oncology';
 
 export default function EditTumorBoardPage() {
   const params = useParams() as { locale: string; id: string };
@@ -39,6 +27,8 @@ export default function EditTumorBoardPage() {
 
   const { data: boardCase, isLoading } = useTumorBoardCase(params.id);
   const updateCase = useUpdateTumorBoardCase();
+  const reopen = useReopenTumorBoardCase();
+  const [reopening, setReopening] = useState(false);
 
   const [meetingDate, setMeetingDate] = useState('');
   const [status, setStatus] = useState('scheduled');
@@ -49,7 +39,7 @@ export default function EditTumorBoardPage() {
   const [pathologyReport, setPathologyReport] = useState('');
   const [molecularProfile, setMolecularProfile] = useState('');
   const [mdtRecommendation, setMdtRecommendation] = useState('');
-  const [attendees, setAttendees] = useState<AttendeeRow[]>([{ role: '', specialty: '' }]);
+  const [attendees, setAttendees] = useState<TumorBoardAttendee[]>([emptyAttendee()]);
 
   useEffect(() => {
     if (boardCase) {
@@ -65,38 +55,35 @@ export default function EditTumorBoardPage() {
       const existing = boardCase.attendees ?? [];
       setAttendees(existing.length > 0
         ? existing.map((a) => ({ staffId: a.staffId ?? '', role: a.role ?? '', specialty: a.specialty ?? '' }))
-        : [{ role: '', specialty: '' }]);
+        : [emptyAttendee()]);
     }
   }, [boardCase]);
 
-  const addAttendee = () => setAttendees((p) => [...p, { role: '', specialty: '' }]);
-  const removeAttendee = (i: number) => setAttendees((p) => p.filter((_, idx) => idx !== i));
-  const updateAttendee = (i: number, field: keyof AttendeeRow, v: string) =>
-    setAttendees((p) => p.map((a, idx) => idx === i ? { ...a, [field]: v } : a));
+  const locked = boardCase?.status === 'completed';
+  /** What a completed case must record. */
+  const missingDecision = [!treatmentIntent && 'treatment intent', !reviewOutcome && 'outcome', !mdtRecommendation.trim() && 'recommendation'].filter(Boolean);
+  const isValid = meetingDate && (status !== 'completed' || !missingDecision.length);
 
-  const isValid = meetingDate;
-
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    const filledAttendees = attendees
-      .filter((a) => a.staffId || a.role || a.specialty)
-      .map((a) => ({ ...(a.staffId ? { staffId: a.staffId } : {}), role: a.role, specialty: a.specialty }));
-    await updateCase.mutateAsync({
-      id: params.id,
-      data: {
-        meetingDate,
-        status,
-        treatmentIntent: treatmentIntent || undefined,
-        reviewOutcome: reviewOutcome || undefined,
-        clinicalSummary: clinicalSummary || undefined,
-        imagingFindings: imagingFindings || undefined,
-        pathologyReport: pathologyReport || undefined,
-        molecularProfile: molecularProfile || undefined,
-        mdtRecommendation: mdtRecommendation || undefined,
-        attendees: filledAttendees,
+    updateCase.mutate(
+      {
+        id: params.id,
+        data: {
+          meetingDate, status,
+          // Emptied fields go as null so they are cleared
+          treatmentIntent: treatmentIntent || null,
+          reviewOutcome: reviewOutcome || null,
+          clinicalSummary: clinicalSummary || null,
+          imagingFindings: imagingFindings || null,
+          pathologyReport: pathologyReport || null,
+          molecularProfile: molecularProfile || null,
+          mdtRecommendation: mdtRecommendation || null,
+          attendees: attendeePayload(attendees),
+        },
       },
-    });
-    back();
+      { onSuccess: back },
+    );
   };
 
   const subtitle = [boardCase?.cancer_type, boardCase?.primary_site].filter(Boolean).join(' · ') || undefined;
@@ -144,7 +131,22 @@ export default function EditTumorBoardPage() {
         </div>
       )}
 
-      <div className="space-y-6">
+      {locked && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/40 px-4 py-3 text-sm">
+          <span className="flex items-center gap-2"><Lock className="h-4 w-4 text-muted-foreground" />This case is completed and locked. Reopen it to make changes.</span>
+          <Button variant="outline" size="sm" onClick={() => setReopening(true)}>Reopen Case</Button>
+        </div>
+      )}
+      <ReasonDialog
+        open={reopening} onClose={() => setReopening(false)} title="Reopen this case" confirmLabel="Reopen Case"
+        description="The case returns to In Review. Its decision stays on record until it is completed again."
+        placeholder="e.g. New imaging changes the recommendation" busy={reopen.isPending} error={reopen.error}
+        onConfirm={(reason) => reopen.mutate({ id: params.id, reason }, { onSuccess: () => setReopening(false) })}
+      />
+      <StatusHistory changes={boardCase?.status_history} />
+
+      {/* A disabled fieldset makes every control inside read-only */}
+      <fieldset disabled={locked} className="space-y-6">
         <FormSection icon={CalendarDays} title="Meeting Details" description="When the board meets and where the case stands">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <FormField id="meetingDate" label="Meeting Date" required>
@@ -164,44 +166,7 @@ export default function EditTumorBoardPage() {
           </div>
         </FormSection>
 
-        <FormSection
-          icon={UsersRound}
-          title="Attendees"
-          description="Who sits on the board for this case: person, role and specialty"
-          contentClassName="space-y-3"
-          actions={
-            <Button type="button" variant="ghost" size="sm" onClick={addAttendee}>
-              <Plus className="h-4 w-4 mr-1" />Add
-            </Button>
-          }
-        >
-          {attendees.map((attendee, i) => (
-            <div key={i} className="flex gap-2 items-center">
-              <div className="flex-1 grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <StaffSelect value={attendee.staffId} onChange={(v) => updateAttendee(i, 'staffId', v)} ariaLabel={`Attendee ${i + 1}`} />
-                <Select value={attendee.role || '__none'} onValueChange={(v) => updateAttendee(i, 'role', v === '__none' ? '' : v)}>
-                  <SelectTrigger className="h-9" aria-label={`Attendee ${i + 1} role`}><SelectValue placeholder="Role" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__none">— Role —</SelectItem>
-                    {ROLES.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-                <Select value={attendee.specialty || '__none'} onValueChange={(v) => updateAttendee(i, 'specialty', v === '__none' ? '' : v)}>
-                  <SelectTrigger className="h-9" aria-label={`Attendee ${i + 1} specialty`}><SelectValue placeholder="Specialty" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__none">— Specialty —</SelectItem>
-                    {SPECIALTIES.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
-              {attendees.length > 1 && (
-                <Button type="button" variant="ghost" size="sm" className="h-9 w-9 p-0 text-muted-foreground hover:text-destructive" onClick={() => removeAttendee(i)} aria-label={`Remove attendee ${i + 1}`}>
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              )}
-            </div>
-          ))}
-        </FormSection>
+        <AttendeeEditor rows={attendees} onChange={setAttendees} />
 
         <FormSection icon={Stethoscope} title="Clinical Information" description="Summary, imaging, pathology and molecular findings for the board">
           <FormField id="clinicalSummary" label="Clinical Summary">
@@ -219,6 +184,9 @@ export default function EditTumorBoardPage() {
         </FormSection>
 
         <FormSection icon={Gavel} title="MDT Decision" description="The board's treatment intent, outcome and recommendation">
+          {status === 'completed' && missingDecision.length > 0 && (
+            <p role="alert" className="text-sm text-destructive">Record the {missingDecision.join(', ')} to complete the case.</p>
+          )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <FormField id="treatmentIntent" label="Treatment Intent">
               <Select value={treatmentIntent || '__none'} onValueChange={(v) => setTreatmentIntent(v === '__none' ? '' : v)}>
@@ -252,13 +220,16 @@ export default function EditTumorBoardPage() {
           </FormField>
         </FormSection>
 
+        <FormError error={updateCase.error} fallback="The case could not be saved. Try again." />
+        {!locked && (
         <FormActions onCancel={back} busy={updateCase.isPending}>
           <Button onClick={handleSubmit} disabled={!isValid || updateCase.isPending} className="gap-2">
             <Save className="h-4 w-4" />
             {updateCase.isPending ? 'Saving...' : 'Save Changes'}
           </Button>
         </FormActions>
-      </div>
+        )}
+      </fieldset>
     </div>
   );
 }

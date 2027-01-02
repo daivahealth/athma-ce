@@ -12,7 +12,7 @@ import {
 import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FormActions, FormField, FormSection } from '@/components/forms/form-layout';
-import { LoadingState } from '@/plugins/oncology/components/shared';
+import { FormError, LoadingState } from '@/plugins/oncology/components/shared';
 import { useProtocol, useUpdateProtocol, useCancerTypes } from '@/plugins/oncology/hooks/use-oncology';
 import type { LabPrerequisite, HydrationOrder, OncologyCancerType, ProtocolPhase } from '@/plugins/oncology/types';
 import { ProtocolRegimenBuilder } from '@/plugins/oncology/components/protocol-builder/ProtocolRegimenBuilder';
@@ -60,10 +60,10 @@ export default function EditProtocolPage() {
   const phaseErrors = validatePhases(cleanPhases(phases));
   const isValid = code && name && cancerType && intent;
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
     if (phaseErrors.length) { setShowErrors(true); return; }
-    await updateProtocol.mutateAsync({
+    updateProtocol.mutate({
       id: params.id,
       data: {
         name,
@@ -76,9 +76,8 @@ export default function EditProtocolPage() {
         supportiveCare: supportiveCare.filter(Boolean),
         hydration: hydration.filter((h) => h.fluid),
         labPrerequisites: labPrerequisites.filter((l) => l.test && l.parameter),
-      } as Parameters<typeof updateProtocol.mutateAsync>[0]['data'],
-    });
-    back();
+      } as Parameters<typeof updateProtocol.mutate>[0]['data'],
+    }, { onSuccess: back });
   };
 
   const header = (
@@ -288,6 +287,7 @@ export default function EditProtocolPage() {
           ))}
         </FormSection>
 
+        <FormError error={updateProtocol.error} />
         <FormActions onCancel={back} busy={updateProtocol.isPending}>
           <Button onClick={handleSubmit} disabled={!isValid || updateProtocol.isPending} className="gap-2">
             <Save className="h-4 w-4" />

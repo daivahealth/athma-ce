@@ -113,7 +113,7 @@ INSERT INTO plugin_oncology.tumor_staging (
   staging_date, status, notes, created_at, updated_at
 ) VALUES (
   uuid_from_text('staging-noora-clinical'),'11111111-1111-1111-1111-111111111111',uuid_from_text('diagnosis-noora'),uuid_from_text('patient-noora-al-kaabi'),uuid_from_text('encounter-noora-03'),'23ef067c-d352-5415-945b-9b802d20bc3c',
-  'Ann Arbor','Lugano','clinical','II','Right cervical and axillary lymph nodes','Diffuse large B-cell lymphoma',
+  'Lugano',NULL,'clinical','II','Right cervical and axillary lymph nodes','Diffuse large B-cell lymphoma',
   '2024-05-20','active','Staging by PET-CT and bone marrow biopsy: nodal disease on one side of the diaphragm, no marrow involvement.',NOW(),NOW()
 );
 
@@ -323,7 +323,7 @@ VALUES
    'cancer_diagnosis', uuid_from_text('diagnosis-noora'), jsonb_build_object('cancerType','Non-Hodgkin Lymphoma','primarySite','Right cervical lymph node','clinicalStatus','active','metastaticStatus','regional'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-noora-al-kaabi'), uuid_from_text('diagnosis-noora'), 'staging', TIMESTAMPTZ '2024-05-20 12:00+00',
    'Clinical staging — Ann Arbor Stage II', 'Staging by PET-CT and bone marrow biopsy: nodal disease on one side of the diaphragm, no marrow involvement.',
-   'tumor_staging', uuid_from_text('staging-noora-clinical'), jsonb_build_object('stagingSystem','Ann Arbor','stageGroup','II'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
+   'tumor_staging', uuid_from_text('staging-noora-clinical'), jsonb_build_object('stagingSystem','Lugano','stageGroup','II'), 'info', '23ef067c-d352-5415-945b-9b802d20bc3c', NOW()),
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', uuid_from_text('patient-noora-al-kaabi'), uuid_from_text('diagnosis-noora'), 'tumor_board', TIMESTAMPTZ '2024-05-27 14:00+00',
    'Tumor board — curative intent', 'MDT recommendation: R-CHOP x6 cycles every 21 days for limited-stage DLBCL.',
    'tumor_board_case', uuid_from_text('tumor-board-noora'), jsonb_build_object('treatmentIntent','curative'), 'milestone', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),

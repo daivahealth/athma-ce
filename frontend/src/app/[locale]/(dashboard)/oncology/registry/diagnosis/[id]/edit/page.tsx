@@ -13,7 +13,7 @@ import {
 import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FIELD_CONTROL, FormActions, FormField, FormSection } from '@/components/forms/form-layout';
-import { LoadingState } from '@/plugins/oncology/components/shared';
+import { FormError, LoadingState } from '@/plugins/oncology/components/shared';
 import { PatientContextCard, patientFromRecord } from '@/plugins/oncology/components/FormContextCards';
 import {
   useCancerDiagnosis,
@@ -178,9 +178,9 @@ export default function EditDiagnosisPage() {
 
   const isValid = cancerType && primarySite && diagnosisDate;
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await updateDiagnosis.mutateAsync({
+    updateDiagnosis.mutate({
       id: params.id,
       data: {
         cancerType,
@@ -199,8 +199,7 @@ export default function EditDiagnosisPage() {
         ecogAtDiagnosis: ecogAtDiagnosis ? parseInt(ecogAtDiagnosis, 10) : undefined,
         notes: notes || undefined,
       },
-    });
-    back();
+    }, { onSuccess: back });
   };
 
   const header = (
@@ -453,6 +452,7 @@ export default function EditDiagnosisPage() {
           </FormField>
         </FormSection>
 
+        <FormError error={updateDiagnosis.error} />
         <FormActions onCancel={back} busy={updateDiagnosis.isPending}>
           <Button onClick={handleSubmit} disabled={!isValid || updateDiagnosis.isPending} className="gap-2">
             <Save className="h-4 w-4" />

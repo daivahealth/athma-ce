@@ -139,13 +139,21 @@ What a clinician did with one piece of candidate-queue evidence, so it leaves th
 
 Unique on `(tenant_id, source_type, source_id)`; a later decision on the same result overwrites the earlier one. Created by `npm run db:push` in `plugins/oncology` (no migration file).
 
-### `tumor_stagings`
+### `tumor_staging`
 
 | Key addition | Notes |
 |---|---|
 | `cancer_diagnosis_id` | Required FK to `cancer_diagnoses` |
-| `staging_edition` | e.g. "AJCC 8th" |
+| `staging_system` | One code per system (`AJCC TNM`, `UICC TNM`, `FIGO`, `Lugano`, `Ann Arbor`, `Rai`, `Binet`, `R-ISS`, `ELN`, …); only systems used for the cancer type are accepted |
+| `staging_edition` | e.g. `8th`; required for TNM and FIGO |
 | `staging_type` | clinical, pathological, restaging, recurrence |
+| `t_category`, `n_category`, `m_category` | Stored without the letter (`3`, `1a`, `is`, `X`); `cT3` and `T3` are converted |
+| `stage_override_reason` | Why a stage group that contradicts T/N/M was accepted |
+
+The rules are in `backend/src/staging-rules.ts`. They reject invalid codes, and stop impossible
+combinations (M1 below stage IV, in-situ disease above stage 0, and similar) unless a reason is given.
+There is **no stage lookup table**: the stage group is chosen by the clinician, not calculated from T, N
+and M. AJCC tables are licensed content and would have to be supplied.
 
 ### `tumor_board_cases`
 
@@ -157,6 +165,11 @@ Unique on `(tenant_id, source_type, source_id)`; a later decision on the same re
 | `recommended_pathway` | JSONB — ordered list of `{ modality, sequence, details }` |
 | `review_outcome` | approved, deferred_for_more_info, second_opinion, clinical_trial |
 | `molecular_profile` | TEXT — genomic/molecular findings |
+| `status_history` | JSONB — `[{ from, to, reason, by, at }]` |
+
+A case can be completed only with a treatment intent, outcome and recommendation. It is then locked;
+`POST /tumor-board/:id/reopen` with a reason returns it to `in_review`. Completing it again amends the
+decision event on the timeline instead of adding a second one.
 
 ### `oncology_care_plans`
 
@@ -173,6 +186,13 @@ Treatment plan originating from tumor board or direct oncologist decision.
 | `status` | VARCHAR(30) | draft, active, on_hold, completed, cancelled, revised |
 | `approved_by` | UUID? | Provider who approved |
 | `approved_at` | TIMESTAMPTZ? | |
+| `status_history` | JSONB | `[{ from, to, reason, by, at }]` |
+
+A new plan is always a `draft`, and **only approval makes it `active`**. After that: active ↔ on_hold,
+active or on_hold → completed or cancelled; holding and cancelling need a reason. Completed, cancelled and
+revised plans accept notes only. `start_date` / `end_date` follow the modality dates when those are set.
+Anyone with `oncology.care_plan.approve` can approve, including the author; there is no separate
+"submitted" step.
 
 ### `chemo_protocols`
 
@@ -184,7 +204,7 @@ Reusable protocol templates. Unique per `(tenant_id, code)`.
 | `name` | VARCHAR(200) | Full protocol name |
 | `cancer_type` | VARCHAR(200) | Target cancer type |
 | `intent` | VARCHAR(50) | curative, adjuvant, neoadjuvant, palliative |
-| `phases` | JSONB | **Source of truth (schema v2).** Ordered phases `{ id, name, cycles, cycleDurationDays, drugs[] }`; each drug line `{ id, drug, dose, unit, route, days[], doseFormula, infusionDurationMin?, diluent?, maxDose?, doseLevels?[], overrides?[] }`. `[]` on rows saved before v2 — the API reads those as one `Main` phase. Shape and rules: [API — Phase-based regimen](../../api/ONCOLOGY-API-ENDPOINTS.md#phase-based-regimen-phases) |
+| `phases` | JSONB | **Source of truth (schema v2).** Ordered phases `{ id, name, cycles, cycleDurationDays, drugs[] }`; each drug line `{ id, drug, dose, unit, route, days[], doseFormula, dosesPerDay?, infusionDurationMin?, diluent?, maxDose?, doseLevels?[], overrides?[] }`. `[]` on rows saved before v2 — the API reads those as one `Main` phase. Shape and rules: [API — Phase-based regimen](../../api/ONCOLOGY-API-ENDPOINTS.md#phase-based-regimen-phases) |
 | `regimen` | JSONB | Derived from `phases` on save (one entry per phase drug line, base dose, `phase` name) — kept for legacy readers. Array of `{ drug, dose, unit, route, day, doseFormula, infusionDurationMin, diluent, phase? }` |
 | `total_cycles` | INT | Derived: sum of phase cycles |
 | `cycle_duration_days` | INT | Derived: first phase's cycle length |
@@ -207,13 +227,17 @@ maintenance` × 11.
   the cycle number *within the phase*, so changing an earlier phase's cycle count doesn't move them.
   Example: trastuzumab 6 mg/kg with a cycle-1 override of 8 mg/kg (loading).
 - **Dose levels** (DL−1, DL−2) are stored per drug line for later use at order time.
+- **The unit decides the calculation** (`backend/src/dosing.ts`): `…/m²` by BSA, `…/kg` by weight, `AUC` by
+  Calvert, a plain unit as a fixed dose. A `doseFormula` that disagrees with the unit is rejected, as is an
+  unknown unit.
+- **`dosesPerDay`** (1, 2, 3, 4 or 6): `dose` and `maxDose` are per administration; the daily dose is
+  `dose × dosesPerDay`. Capecitabine 1250 mg/m² twice daily is `dose: 1250, dosesPerDay: 2`.
 - **Builder UI** (new/edit protocol): phase cards, a drug × cycle **matrix** (click a cell to change
   that one cycle; changed cells are highlighted) and a **day-by-day schedule preview** (treatment
   day, week, `C{n} D{d}`, optional sample start date that flags weekends). The preview is not a
-  patient schedule; patient treatment plans are not built yet.
-- **Orders:** the new-order form calculates doses only for the drugs of the entered cycle (with
-  overrides and `maxDose` applied), and `GET /orders/:id` returns that cycle's drugs as
-  `protocol_regimen`.
+  patient schedule; that is made when a [treatment schedule](#patient-treatment-schedule--treatment_plans-treatment_cycles-treatment_days) starts.
+- **Orders:** the server calculates the doses (see `items` under [`chemo_orders`](#chemo_orders)); the
+  new-order form shows them through `POST /orders/preview`.
 - **Schema change:** `phases JSONB NOT NULL DEFAULT '[]'` — apply with the plugin `prisma db push`
   (see [PLUGIN-DEVELOPMENT](../../development/PLUGIN-DEVELOPMENT.md)). Existing rows need no data
   migration; they are read as one phase and written as v2 on the next save.
@@ -229,7 +253,9 @@ Per-patient order instance derived from a protocol. Status workflow and the safe
 | `cancer_diagnosis_id` | UUID? | Soft FK to `cancer_diagnoses` |
 | `oncology_care_plan_id` | UUID? | Soft FK to `oncology_care_plans` |
 | `cycle_number` | INT | |
-| `day_number` | INT | Day within cycle |
+| `day_number` | INT | Day within cycle; the protocol must treat on that day |
+| `treatment_plan_id` | UUID? | Set when the order came from a treatment schedule day |
+| `items` | JSONB | What is given that day with calculated doses (same shape as `treatment_days.items`). Calculated by the server on save, fixed once approved. Empty on orders saved before the column existed: those are calculated when read and returned with `items_recalculated: true` |
 | `scheduled_date` | DATE | |
 | `weight_kg` | DECIMAL? | Patient biometric at time of order |
 | `height_cm` | DECIMAL? | |
@@ -237,7 +263,7 @@ Per-patient order instance derived from a protocol. Status workflow and the safe
 | `creatinine_clearance` | DECIMAL? | mL/min |
 | `hepatic_adjustment_grade` | VARCHAR(10)? | normal, child_a, child_b, child_c |
 | `renal_adjustment_grade` | VARCHAR(10)? | normal, mild, moderate, severe |
-| `dose_adjustments` | JSONB | Manual per-drug adjustments with reason |
+| `dose_adjustments` | JSONB | Per-drug adjustments with reason: 1–100 %, applied to `items` |
 | `pre_chemo_checklist` | JSONB | Consent, allergy review, lab review checkboxes + dates |
 | `ordering_provider` | UUID | Signed-in user who created the order (never client-supplied) |
 | `approved_by` | UUID? | Pharmacist / second-physician sign-off |
@@ -248,7 +274,7 @@ Per-patient order instance derived from a protocol. Status workflow and the safe
 | `administered_by` | UUID? | Nurse who administered |
 | `administered_at` | TIMESTAMPTZ? | |
 | `adverse_reactions` | JSONB | Array of `{ drug, ctcaeGrade, type, onsetTime, description }` |
-| `administration_details` | JSONB | Per-drug: `[{ drug, startedAt, completedAt, ratePerHour, accessSite }]` |
+| `administration_details` | JSONB | Per-drug: `[{ drug, sequence, startedAt, completedAt, stoppedAt, stopReason, pauses[], plannedDose, actualDose, doseUnit, ratePerHour, accessSite }]`. `sequence` tells two lines of the same drug apart (fluorouracil bolus and infusion) |
 
 ### Patient treatment schedule — `treatment_plans`, `treatment_cycles`, `treatment_days`
 
@@ -268,15 +294,22 @@ that day in order: `lab` checks (first treatment day of each cycle, from `lab_pr
 patient dose, route, infusion, diluent, warnings) and `supportive` care (first day of cycle).
 
 **Dosing:** BSA by Mosteller; `bsa` × m², `weight` × kg, `fixed` as written, `auc` by Calvert
-(AUC × (CrCl + 25), CrCl capped at 125 mL/min — needs CrCl). `maxDose` caps the mg dose. A cycle
+(AUC × (CrCl + 25), CrCl capped at 125 mL/min — needs CrCl). Doses are whole numbers from 100, one
+decimal from 1 and two decimals below 1. `maxDose` caps each administration. A cycle
 dose level (−1, −2) uses the drug line's predefined `doseLevels`. A drug with no dose levels at
 all is not reduced (e.g. trastuzumab); one that defines other levels but not the requested one
 keeps the full dose and the item carries a warning.
 
 **Behaviour:**
+- **Number of cycles** comes from the care plan's chemotherapy modality when it asks for fewer than the
+  protocol has. A care plan can have one running schedule at a time.
 - **Delay a cycle** moves that cycle and every later one by N days (refused once any of those days
-  is ordered or given). **Dose level** changes and **updated measurements** re-dose open days only
-  (`planned`, `held`).
+  is ordered or given); held orders move with their day. **Dose level** changes and **updated
+  measurements** re-dose days not yet given and orders not yet approved; approved orders keep their doses.
+- **Status:** active ↔ on_hold, active → completed (once no day is open), active or on_hold → cancelled. Holding holds the open
+  orders too, and cancelling cancels them. Hold, cancel and skip need a reason (`status_reason`,
+  `status_changed_by`, `status_changed_at` on the day). Orders cannot move forward while the schedule is
+  not active. A cycle's status is worked out from its days.
 - **Create order** on a day creates the `chemo_order` (cycle, day, date, BSA, weight, height, CrCl,
   dose-level `dose_adjustments`) and marks the day `ordered`. Completing the order marks the day
   `given`, holding it marks it `held`, cancelling it frees the day (`planned`, link removed).
@@ -469,7 +502,10 @@ frontend/src/plugins/oncology/
 ├── types/index.ts                    # TypeScript interfaces (snake_case, matches raw SQL)
 ├── services/oncology-service.ts      # Axios API calls (BASE_URL = '/plugins/oncology')
 ├── hooks/use-oncology.ts             # React Query hooks
-├── lib/group-timeline.ts             # Groups chemo/RT events into courses; oldest- or newest-first
+├── lib/dosing.ts, staging-rules.ts, fraction-schedule.ts # Copies of the backend files; must stay identical (mirrored-rules.test.ts)
+├── lib/administration.ts             # Rows and states for drug preparation and administration
+├── lib/datetime-local.ts             # Instants ↔ datetime-local inputs
+├── lib/group-timeline.ts             # Groups chemo events by schedule and RT events by prescription; oldest- or newest-first
 ├── lib/timeline-journey.ts           # Pure layout for the timeline's journey chart, day-of-journey
 └── components/
     ├── AddDiagnosisSheet.tsx         # Slide-over diagnosis form (legacy; the registry uses registry/new)
@@ -479,6 +515,13 @@ frontend/src/plugins/oncology/
     ├── treatment-schedule/DaySheet.tsx # Timed day sheet (checks, sequence, supportive care)
     ├── dashboard/PopulationHealthView.tsx # Population health tab (Recharts incidence + age/gender, stage bar)
     ├── cockpit/                      # Patient cockpit: DiseaseOverview, TreatmentJourney, MarkerTrends, NextUp
+    ├── StagingFields.tsx             # System/edition/TNM/stage pickers with live checks (new + edit staging)
+    ├── ModalityPlanEditor.tsx        # Care plan modalities, estimated end dates, overall dates
+    ├── CarePlanStatusBar.tsx / StatusHistory.tsx # Approve, hold, resume, complete, cancel; who changed what and why
+    ├── AdministrationTracker.tsx     # Per-drug start, pause, stop, complete and dose given
+    ├── FractionScheduleFields.tsx / FractionDialogs.tsx # Treatment-day pattern and preview; deliver, miss, move
+    ├── ReasonDialog.tsx              # Confirmation that needs a reason
+    ├── AttendeeEditor.tsx            # Tumour-board attendees
     ├── StaffSelect.tsx               # Staff picker (tumour-board attendees)
     ├── TimelineJourney.tsx           # Cancer timeline swimlane overview (layout from lib/timeline-journey.ts)
     ├── TimelineEventCard.tsx / TimelineGroupCard.tsx # Timeline feed cards (a course groups its sessions)
@@ -534,7 +577,13 @@ plugins/oncology/
         ├── oncology.service.ts       # Raw SQL via $queryRawUnsafe() (no cross-schema Prisma joins)
         ├── protocol-phases.ts        # Phase regimen parse/derive/resolve
         ├── registry-candidates.ts    # Candidate-queue rules: malignancy/RADS text matching, ICD ranges, grouping
-        ├── treatment-schedule.ts     # Pure schedule generation + dosing (BSA, weight, AUC)
+        ├── dosing.ts                 # Dose units and patient-dose calculation (mirrored in the frontend)
+        ├── staging-rules.ts          # Staging codes and contradictions (mirrored in the frontend)
+        ├── fraction-schedule.ts      # Fraction dates, pattern and dose checks (mirrored in the frontend)
+        ├── status-rules.ts           # Care plan, tumour board and schedule transitions, reasons
+        ├── administration-rules.ts   # What verification and completion need on record
+        ├── sql-update.ts             # Builds UPDATEs from the fields sent; blank clears a field
+        ├── treatment-schedule.ts     # Pure schedule generation, order items, dose adjustments
         ├── treatment-schedule.service.ts    # Treatment plans, cycles, days, worklist
         └── treatment-schedule.controller.ts # /treatment-plans, /treatment-days
 ```
@@ -592,14 +641,14 @@ The Phase 2 chemotherapy module implements ASCO/ONS Chemotherapy Administration 
 |---|---|
 | Standardised protocol naming | `ChemoProtocol.code` unique per tenant |
 | Complete regimen specification | `phases` JSON: per-phase cycles and drugs (dose, route, days, formula, infusion), cycle-specific overrides, dose levels |
-| Dose calculation (BSA/weight) | Auto-calculated in orders/new; stored in `dose_adjustments` |
+| Dose calculation (BSA/weight/AUC) | Calculated by the server and stored in `chemo_orders.items`; an order with an uncalculated dose cannot be submitted or approved |
 | Organ function dose adjustment | `hepatic_adjustment_grade`, `renal_adjustment_grade`; manual adjustment rows |
 | Lab prerequisites before cycle | `lab_prerequisites` on protocol; checklist review on order |
 | Informed consent documented | Pre-chemo checklist checkbox + consent date in `pre_chemo_checklist` JSON; **required before approval** |
 | Allergy check | Manual review captured in `pre_chemo_checklist`; **required before approval** (not yet linked to the patient allergy list) |
 | Pharmacist/second-physician sign-off | `approveChemoOrder` → `approved_by`, `approved_at`; approver must differ from the ordering provider |
 | Nurse bedside verification (dual-check) | `verifyChemoOrder` → `verified_by` (must differ from approver), `second_verified_by` (independent user; required under dual sign-off) |
-| Administration time documentation | `administration_details` JSON per drug |
+| Administration time documentation | `administration_details` JSON per drug: start, pauses, stop or completion, and dose given |
 | Adverse event capture (CTCAE) | `adverse_reactions` JSON with CTCAE grade 1–5 |
 | Dual sign-off switch | `oncology.chemo.require_dual_sign` config key (declared in `athma-plugin.json`, default `true`) |
 
@@ -620,6 +669,13 @@ with `npm test` in `plugins/oncology`) and are applied by `OncologyService` befo
   `consentDocumented`, `allergiesReviewed`, `labsReviewed`, `labsWithinRange`, `bsaVerified`, `doseVerified`
   (`premedicationsOrdered` is optional). Orders created from a treatment day start with an empty
   checklist, which is completed on the order screen before approval.
+- Changing an order's measurements, cycle, day or adjustments clears the BSA and dose ticks of its
+  checklist, so they are checked again before approval.
+- Verification needs, for every drug: prepared by, preparation time, lot number and an expiry date that has
+  not passed. All nine bedside checks must be ticked.
+- A day can be completed only when every drug was given (start, end and dose given) or stopped with a
+  reason. Each adverse reaction needs its drug, CTCAE grade and type.
+- Hold, cancel and resume need a reason.
 - Verification cannot be done by the approver. `second_verified_by` must be a user id different from the
   verifier; under dual sign-off it is required and must also differ from the approver and orderer.
 - With dual sign-off on, administration starts only from `verified` with a second verifier recorded; with
@@ -647,10 +703,45 @@ cd plugins/oncology
 CLINICAL_DATABASE_URL="$(grep -E '^CLINICAL_DATABASE_URL=' ../../backend/services/clinical/.env.local | cut -d= -f2-)" npm run db:push
 ```
 
+**January 2027 schema and data change.** `db:push` (as above) adds `stage_override_reason`,
+`chemo_orders.items` and `treatment_plan_id`, day status reasons, `status_history` on tumour board cases and
+care plans, `schedule_pattern`, `dose_variance_reason` and `early_completion_reason`, and makes
+`radiation_prescriptions.encounter_id` optional. All additive. Then run the data fix once; it can be
+repeated safely:
+
+```bash
+cd plugins/oncology/backend/prisma/data-fixes
+psql "$CLINICAL_DATABASE_URL" -v ON_ERROR_STOP=1 -f 2027-01-oncology-gap-fixes.sql
+```
+
+It converts staging codes, clears patient ids that were stored as radiation encounter ids, links existing
+orders to their schedule, and lists what needs a person: protocol lines whose unit and formula disagree, oral
+drugs with no doses per day, stagings that break the rules, and courses above their prescribed dose.
+
+## Radiation Therapy
+
+```
+DRAFT → APPROVED → ACTIVE → COMPLETED
+DRAFT | APPROVED | ACTIVE → CANCELLED (with a reason)
+```
+
+- **Prescription:** total dose, dose per fraction and number of fractions must agree. The treatment site is
+  required, and laterality too for paired sites. The prescriber cannot approve their own prescription.
+  Only a draft can be edited. Rx numbers are generated (`RTX-YY-NNNNN`).
+- **Activation** needs a completed simulation, an approved plan, and all fractions scheduled on it. A plan is
+  approved only after contouring and physics QA are done.
+- **Fractions** take their count and dose from the prescription. Dates follow `schedule_pattern`: Monday to
+  Friday, twice daily with a minimum gap, alternate days, every N days or selected weekdays, skipping the
+  listed holidays. The holiday list is typed per prescription; it is not linked to a facility calendar.
+- **Deliver** needs an active prescription. A dose other than planned needs a reason, and the course can never
+  exceed the prescribed total. **Miss** needs a reason and by default adds a make-up fraction after the last.
+  A fraction can be **moved**, one at a time.
+- **Completion** adds up delivered fractions and dose on the server; stopping short needs a reason.
+
 ## Phase Roadmap
 
 | Phase | Scope | Status |
 |-------|-------|--------|
 | Phase 1 | Registry, Diagnosis, Staging, Tumor Board, Care Plan | Complete |
 | Phase 2 | Chemotherapy — ChemoProtocol → consent → lab check → ChemoOrder → administration | Complete |
-| Phase 3 | Radiation Therapy — prescription, simulation, planning, fractions, on-treatment review, completion | Implemented (see [API](../../api/ONCOLOGY-API-ENDPOINTS.md); endpoint reference for radiation still to be written) |
+| Phase 3 | Radiation Therapy — prescription, simulation, planning, fractions, on-treatment review, completion | Implemented ([API](../../api/ONCOLOGY-API-ENDPOINTS.md#radiation-therapy)) |

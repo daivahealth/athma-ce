@@ -1,6 +1,8 @@
 'use client';
 
+import { AlertTriangle } from 'lucide-react';
 import { ToneBadge } from '@/components/ui/tone-badge';
+import { getApiErrorMessage } from '@/lib/api/errors';
 import { oncologyStatusTone } from '@/plugins/oncology/lib/oncology-tone';
 import type { OncologyPatientDisplay } from '@/plugins/oncology/types';
 
@@ -16,6 +18,17 @@ export function LoadingState() {
   return (
     <div className="flex items-center justify-center h-40">
       <p className="text-muted-foreground">Loading...</p>
+    </div>
+  );
+}
+
+/** Why a save was refused, in the server's words. Renders nothing without an error. */
+export function FormError({ error, fallback = 'This could not be saved. Try again.' }: { error?: unknown; fallback?: string }) {
+  if (!error) return null;
+  return (
+    <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+      <span>{getApiErrorMessage(error, fallback)}</span>
     </div>
   );
 }

@@ -55,14 +55,15 @@ export default function DayCarePage() {
   const { data, isLoading } = useTreatmentDays({ date }, /^\d{4}-\d{2}-\d{2}$/.test(date), wall ? 60_000 : false);
   const days = useMemo(() => data?.data ?? [], [data]);
 
-  const prep = useMemo(() => days.flatMap((d) =>
+  // Nothing is prepared for a held day or a schedule on hold
+  const prep = useMemo(() => days.filter((d) => d.status !== 'held' && d.plan_status === 'active').flatMap((d) =>
     d.items.filter((i) => i.kind === 'chemo').map((i) => ({ day: d, item: i }))), [days]);
   const drugTotals = useMemo(() => {
     const m = new Map<string, { count: number; total: number; unit: string }>();
     for (const { item } of prep) {
       const key = `${item.drug}|${item.calculatedUnit}`;
       const e = m.get(key) ?? { count: 0, total: 0, unit: item.calculatedUnit ?? '' };
-      e.count += 1; e.total += item.calculatedDose ?? 0;
+      e.count += 1; e.total += Number(item.dailyDose ?? item.calculatedDose ?? 0);
       m.set(key, e);
     }
     return [...m.entries()].map(([k, v]) => ({ drug: k.split('|')[0], ...v })).sort((a, b) => a.drug.localeCompare(b.drug));

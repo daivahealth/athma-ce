@@ -349,7 +349,13 @@ POST /api/v1/plugins/oncology/staging
 ```
 **Permission:** `oncology.staging.write`
 
-`cancerDiagnosisId` is **required** — validated against existing cancer diagnosis records.
+Required: `cancerDiagnosisId`, `stagingDate`, `stagingSystem`, and `stagingEdition` for TNM and FIGO. TNM
+systems also need `tCategory`, `nCategory` and `mCategory` (`X` when not assessed).
+
+- Values are stored as codes: `AJCC` → `AJCC TNM`, `8` → `8th`, `cT3` or `T3` → `3`, `3a` → `IIIA`.
+- `400` for an unknown code, or a system not used for the diagnosis's cancer type.
+- `400` when the stage group contradicts T/N/M (for example M1 with stage II), unless `stageOverrideReason` is
+  sent.
 
 ---
 
@@ -358,6 +364,8 @@ POST /api/v1/plugins/oncology/staging
 PUT /api/v1/plugins/oncology/staging/:id
 ```
 **Permission:** `oncology.staging.write`
+
+Partial update. When a staging value changes, the whole record is checked as on create.
 
 ---
 
@@ -399,6 +407,19 @@ PUT /api/v1/plugins/oncology/tumor-board/:id
 ```
 **Permission:** `oncology.tumor_board.manage`
 
+`status: "completed"` needs `treatmentIntent`, `reviewOutcome` and `mdtRecommendation` on the case or in the
+body. A completed case is locked: every later update returns `400` until it is reopened.
+
+---
+
+### Reopen Case
+```
+POST /api/v1/plugins/oncology/tumor-board/:id/reopen
+```
+**Permission:** `oncology.tumor_board.manage`
+
+Body `{ reason }` (required). `completed → in_review`; the change is added to `status_history`.
+
 ---
 
 ## Oncology Care Plans
@@ -431,7 +452,8 @@ POST /api/v1/plugins/oncology/care-plans
 
 Plan number is auto-generated: `OCP-YYYYMM-NNNNN` (sequential per tenant-month).
 
-`cancerDiagnosisId` is **required** and validated.
+`cancerDiagnosisId` and `treatmentIntent` are **required**. A new plan is always a `draft`; any other `status`
+returns `400`.
 
 `plannedModalities` is an array of per-modality entries, each with its own schedule:
 `{ modality, sequence, status, details?, startDate?, endDate?, plannedCycles?, cycleDurationDays?, plannedFractions?, protocolId?, protocolCode?, protocolName? }`.
@@ -448,6 +470,9 @@ PUT /api/v1/plugins/oncology/care-plans/:id
 ```
 **Permission:** `oncology.care_plan.write`
 
+`status` may be `on_hold`, `active` (from `on_hold`), `completed` or `cancelled`; holding and cancelling need
+`statusReason`. A draft cannot be made active here. Completed, cancelled and revised plans accept `notes` only.
+
 ---
 
 ### Approve Care Plan
@@ -457,7 +482,8 @@ POST /api/v1/plugins/oncology/care-plans/:id/approve
 **Permission:** `oncology.care_plan.approve`
 
 No body. Sets `status = 'active'`, records `approved_by` (the signed-in user from the JWT — any
-`approvedBy` in the body is ignored) and `approved_at`. Only `draft` plans can be approved.
+`approvedBy` in the body is ignored) and `approved_at`. Only `draft` plans with at least one modality can be
+approved.
 
 ---
 
@@ -527,9 +553,10 @@ phase 1's last cycle).
         "drug": "Doxorubicin",
         "dose": 60, "unit": "mg/m²", "route": "IV",
         "days": [1],              // cycle days, each ≤ cycleDurationDays
-        "doseFormula": "bsa",     // bsa | weight | fixed | auc
+        "doseFormula": "bsa",     // optional; must match the unit (/m² bsa, /kg weight, AUC auc, else fixed)
+        "dosesPerDay": 1,         // optional: 1, 2, 3, 4 or 6; dose and maxDose are per administration
         "infusionDurationMin": 15, "diluent": "NS 100 mL",
-        "maxDose": 2,             // optional cap per administration, mg
+        "maxDose": 120,           // optional cap per administration, in the unit given (mg, units)
         "doseLevels": [{ "level": -1, "dose": 50 }],
         "overrides": [            // optional cycle-specific changes
           { "cycles": [1], "dose": 8, "days": [1, 8], "infusionDurationMin": 90, "omit": false, "note": "loading dose" }
@@ -614,6 +641,22 @@ For phased protocols, `protocol_regimen` holds only the drugs given in the order
 `phase` / `phaseCycle` / `note` on each entry. `protocol_phases` carries the full phase list.
 Legacy (unphased) protocols return the flat `regimen` unchanged.
 
+`items` lists what is given on that day with the calculated doses, adjustments applied. On orders saved
+before doses were stored it is calculated on reading and `items_recalculated` is `true`; `items_error` says
+why when that is not possible.
+
+---
+
+### Preview Order Doses
+```
+POST /api/v1/plugins/oncology/orders/preview
+```
+**Permission:** `oncology.chemo_order.write`
+
+Body: `protocolId`, `cycleNumber`, `dayNumber`, `weight`, `height` and/or `bsa`, `creatinineClearance?`,
+`doseAdjustments?`. Saves nothing. Returns `{ items, bsa, problems }`; `problems` names each drug whose dose could
+not be calculated.
+
 ---
 
 ### Create Order
@@ -627,6 +670,10 @@ Required: `protocolId` (must be an active protocol), `patientId` or `cancerDiagn
 
 `status` may be omitted (→ `pending`) or `draft`; any other value is rejected. `ordering_provider` is
 always the signed-in user — an `orderingProvider` in the body is ignored.
+
+The server calculates the doses and stores them in `items`; doses in the body are ignored.
+`doseAdjustments`: `[{ drug, adjustmentPercent (1–100), reason }]`. `400` when the cycle is past the
+protocol's end, the protocol does not treat on that day, or (unless `draft`) a dose cannot be calculated.
 
 ---
 
@@ -646,7 +693,8 @@ PUT /api/v1/plugins/oncology/orders/:id
 ```
 **Permission:** `oncology.chemo_order.write`
 
-Only allowed when `status = pending | draft`. Use this to complete `preChemoChecklist` on orders created
+Only allowed when `status = pending | draft`. Changed measurements, cycle, day or adjustments recalculate the
+doses and clear `bsaVerified` and `doseVerified`. An order from a schedule keeps its cycle, day and date. Use this to complete `preChemoChecklist` on orders created
 from a treatment schedule day (they start with an empty checklist).
 
 ---
@@ -675,6 +723,9 @@ POST /api/v1/plugins/oncology/orders/:id/verify
 Transitions: `approved → verified`. Body: `{ secondVerifiedBy?, nurseVerificationChecklist?, drugPreparationDetails? }`.
 `verified_by` is the signed-in user.
 
+- `drugPreparationDetails` needs, for every drug, `preparedBy`, `preparedAt`, `lotNumber` and an `expiryDate`
+  that has not passed; `nurseVerificationChecklist` needs all nine checks.
+
 - The verifier cannot be the approver.
 - `secondVerifiedBy` must be a **user id** (UUID) different from the verifier. Under dual sign-off it is
   required and must also differ from the approver and the ordering provider.
@@ -701,6 +752,9 @@ POST /api/v1/plugins/oncology/orders/:id/complete
 
 Transitions: `in_progress → completed`. Body: `{ administrationDetails, adverseReactions, notes? }`.
 
+`administrationDetails`: one row per drug with `startedAt`, `completedAt` and `actualDose`, or `stoppedAt`,
+`stopReason` and the dose given so far. `400` lists every drug with something missing.
+
 `adverseReactions`: array of `{ drug, ctcaeGrade (1-5), type, onsetTime, description }`.
 
 ---
@@ -711,7 +765,7 @@ POST /api/v1/plugins/oncology/orders/:id/hold
 ```
 **Permission:** `oncology.chemo_order.write`
 
-Transitions `pending | approved | verified | in_progress → held`. Body: `{ reason? }`. A linked treatment
+Transitions `pending | approved | verified | in_progress → held`. Body: `{ reason }` (required). A linked treatment
 day becomes `held`.
 
 ---
@@ -722,7 +776,7 @@ POST /api/v1/plugins/oncology/orders/:id/resume
 ```
 **Permission:** `oncology.chemo_order.write`
 
-Transitions `held → pending`. Body: `{ reason? }`. Clears `approved_*`, `verified_*`,
+Transitions `held → pending`. Body: `{ reason }` (required). Clears `approved_*`, `verified_*`,
 `second_verified_by` and `administered_*`, so the order must be approved and verified again. A linked
 treatment day goes back to `ordered`. Logs a `chemo_resumed` timeline event.
 
@@ -734,7 +788,7 @@ POST /api/v1/plugins/oncology/orders/:id/cancel
 ```
 **Permission:** `oncology.chemo_order.write`
 
-Transitions `draft | pending | approved | verified | held → cancelled`. Body: `{ reason? }`. An
+Transitions `draft | pending | approved | verified | held → cancelled`. Body: `{ reason }` (required). An
 `in_progress` order must be held first; `completed` and `cancelled` orders cannot be cancelled.
 
 ---
@@ -769,14 +823,16 @@ POST /api/v1/plugins/oncology/treatment-plans
 Body: `oncologyCarePlanId` (or `patientId` + `cancerDiagnosisId`), `protocolId`, `startDate`
 (C1D1, `YYYY-MM-DD`), `heightCm` + `weightKg` (or `bsa`), optional `creatinineClearance`
 (required in practice for `auc` drugs — otherwise those items carry a warning and no dose),
-`notes`. Returns the full plan (201).
+`notes`. The care plan must be active and have no running schedule; its planned number of cycles limits the
+schedule. Returns the full plan (201).
 
 ### Update Treatment Plan
 ```
 PUT /api/v1/plugins/oncology/treatment-plans/:id
 ```
-`status` (active | on_hold | completed | cancelled), `notes`, and/or `heightCm`, `weightKg`,
-`bsa`, `creatinineClearance` — changed measurements re-dose open (`planned`/`held`) days.
+`status` (active | on_hold | completed | cancelled), `statusReason` (required to hold or cancel), `notes`, and/or
+`heightCm`, `weightKg`, `bsa`, `creatinineClearance` — changed measurements re-dose days not yet given and
+orders not yet approved. Completed and cancelled schedules cannot be changed.
 
 ### Delay Cycle
 ```
@@ -806,7 +862,7 @@ cycle cards. When the day has an order, rows also carry `labs_reviewed` and `lab
 ```
 PUT /api/v1/plugins/oncology/treatment-days/:id
 ```
-`status` (planned | held | skipped | cancelled), `notes`. Refused while the day has an
+`status` (planned | held | skipped | cancelled), `reason` (required except for `planned`), `notes`. Refused while the day has an
 ordered/given chemo order — change the order instead.
 
 ### Create Order for Day
@@ -816,6 +872,38 @@ POST /api/v1/plugins/oncology/treatment-days/:id/order
 Creates the chemo order from the plan (cycle, day, date, BSA/weight/height/CrCl, dose-level
 `doseAdjustments`) and marks the day `ordered`. Returns `{ order, plan }` (201). Order
 completion / hold / cancel update the day (`given` / `held` / back to `planned`).
+
+---
+
+## Radiation Therapy
+
+Read endpoints need `oncology.radiation.read`, write endpoints `oncology.radiation.write`, approvals
+`oncology.radiation.approve` and delivery `oncology.radiation.deliver`. Broken rules return **400** with the
+reason in `message`. Status flow and rules: [ONCOLOGY-PLUGIN — Radiation Therapy](../features/oncology/ONCOLOGY-PLUGIN.md#radiation-therapy).
+
+| Endpoint | Notes |
+|---|---|
+| `GET /radiation/prescriptions` | Paged; `patientId`, `status`, `search` |
+| `GET /radiation/prescriptions/:id` | |
+| `POST /radiation/prescriptions` | Always creates a `DRAFT`. Required: `cancerProfileId` (the diagnosis), `treatmentIntent`, `modality`, `treatmentSiteId`, `laterality` for paired sites, `totalDoseGy`, `dosePerFractionGy`, `plannedStartDate`. `encounterId` is optional and must be the patient's. `plannedFractions` must agree with the doses. `schedulePattern` as below |
+| `PUT /radiation/prescriptions/:id` | Drafts only. `{ status: "CANCELLED", statusReason }` cancels; no other status can be set here |
+| `POST /radiation/prescriptions/:id/approve` | `DRAFT → APPROVED`; not by the prescriber |
+| `POST /radiation/prescriptions/:id/activate` | `APPROVED → ACTIVE`; needs a completed simulation, an approved plan and every fraction scheduled |
+| `GET /radiation/prescriptions/:id/simulations`, `POST /radiation/simulations`, `GET` / `PUT /radiation/simulations/:id` | |
+| `GET` / `POST /radiation/plans`, `GET` / `PUT /radiation/plans/:id` | An approved plan is locked except for machine and notes |
+| `POST /radiation/plans/:id/approve` | Needs contouring and physics QA completed |
+| `GET /radiation/plans/:planId/fractions` | |
+| `POST /radiation/plans/:planId/fractions/bulk` | `{ startDate?, schedulePattern?, treatmentMachine? }`. Schedules every fraction still needed. `fractionCount` and `dosePerFractionGy` may be sent but must match the prescription |
+| `PUT /radiation/fractions/:id` | `{ plannedDate }` moves an open fraction (at most two a day). Doses and delivery cannot be set here |
+| `POST /radiation/fractions/:id/deliver` | `{ actualDate?, deliveredDoseGy?, treatmentMachine?, doseVarianceReason? }`; the reason is required when the dose differs from the planned dose. Refused above the prescribed total, or within the minimum gap (`minGapHours`, 6 by default) of another delivered fraction |
+| `POST /radiation/fractions/:id/miss` | `{ reason, makeUp?: "append" \| "date" \| "none", date? }` → `{ fraction, replacement, plannedEndDate }` |
+| `GET /radiation/prescriptions/:id/reviews`, `POST /radiation/reviews`, `GET` / `PUT /radiation/reviews/:id` | On-treatment reviews |
+| `POST /radiation/completions` | `prescriptionId`, `completionDate`, toxicity and follow-up text. Delivered dose and fractions are added up by the server; `earlyCompletionReason` is required when they fall short |
+| `GET /radiation/prescriptions/:id/completion` | |
+
+`schedulePattern`: `{ pattern, everyNDays?, weekdays?, minGapHours?, holidays? }`, where `pattern` is `weekdays`
+(default), `twice_daily`, `alternate_days`, `every_n_days` or `selected_weekdays` (`weekdays`: 0 = Sunday), and
+`holidays` lists `YYYY-MM-DD` dates to skip.
 
 ---
 

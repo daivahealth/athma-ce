@@ -2,6 +2,8 @@ import type {
   ChemoProtocol, ProtocolPhase, ProtocolPhaseDrug, ProtocolDrugOverride, RegimenItem,
 } from '@/plugins/oncology/types';
 
+import { formulaForUnit } from './dosing';
+
 // Phase-based protocol helpers (schema v2). The backend mirrors normalize /
 // flatten / validate in plugins/oncology/backend/src/protocol-phases.ts — keep
 // the two in step.
@@ -41,9 +43,11 @@ export function phasesFromLegacy(p: Pick<ChemoProtocol, 'regimen' | 'total_cycle
       unit: r.unit,
       route: r.route,
       days: toDays(r.day),
-      doseFormula: (r.doseFormula ?? 'bsa') as ProtocolPhaseDrug['doseFormula'],
+      doseFormula: (r.doseFormula ?? formulaForUnit(r.unit) ?? 'bsa') as ProtocolPhaseDrug['doseFormula'],
       infusionDurationMin: r.infusionDurationMin,
       diluent: r.diluent,
+      maxDose: r.maxDose,
+      dosesPerDay: r.dosesPerDay,
     })),
   }];
 }
@@ -74,6 +78,7 @@ export interface ResolvedDrug {
   infusionDurationMin?: number;
   diluent?: string;
   maxDose?: number;
+  dosesPerDay?: number;
   overridden: boolean;
   omitted: boolean;
   note?: string;
@@ -83,7 +88,7 @@ export function resolveDrugForCycle(line: ProtocolPhaseDrug, phaseCycle: number)
   const r: ResolvedDrug = {
     lineId: line.id, drug: line.drug, dose: line.dose, unit: line.unit, route: line.route,
     days: line.days, doseFormula: line.doseFormula, infusionDurationMin: line.infusionDurationMin,
-    diluent: line.diluent, maxDose: line.maxDose, overridden: false, omitted: false,
+    diluent: line.diluent, maxDose: line.maxDose, dosesPerDay: line.dosesPerDay, overridden: false, omitted: false,
   };
   // Later overrides win field-by-field
   for (const o of line.overrides ?? []) {
@@ -177,6 +182,7 @@ export function buildRelativeSchedule(phases: ProtocolPhase[]): ScheduleDay[] {
     for (const d of c.drugs) {
       if (d.omitted) continue;
       for (const day of d.days) {
+        if (!Number.isFinite(day)) continue; // text not understood yet
         if (!byDay.has(day)) byDay.set(day, []);
         byDay.get(day)!.push(d);
       }
@@ -208,6 +214,9 @@ export function validatePhases(phases: ProtocolPhase[]): string[] {
     if (!drugs.length) errors.push(`${label}: add at least one drug.`);
     for (const d of drugs) {
       if (!(d.dose > 0)) errors.push(`${label} · ${d.drug}: dose must be greater than 0.`);
+      if (!formulaForUnit(d.unit)) errors.push(`${label} · ${d.drug}: unit "${d.unit}" is not supported.`);
+      const badText = [...d.days, ...(d.overrides ?? []).flatMap((o) => [...o.cycles, ...(o.days ?? [])])].some(Number.isNaN);
+      if (badText) errors.push(`${label} · ${d.drug}: days and cycles must look like 1, 8 or 1-4.`);
       if (!d.days.length) errors.push(`${label} · ${d.drug}: choose at least one day.`);
       const lateDay = [...d.days, ...(d.overrides ?? []).flatMap((o) => o.days ?? [])]
         .find((day) => day > ph.cycleDurationDays);
@@ -225,6 +234,7 @@ export function flattenToRegimen(phases: ProtocolPhase[]): RegimenItem[] {
     drug: d.drug, dose: d.dose, unit: d.unit, route: d.route,
     day: d.days.length === 1 ? d.days[0] : d.days,
     doseFormula: d.doseFormula as RegimenItem['doseFormula'], infusionDurationMin: d.infusionDurationMin, diluent: d.diluent,
+    maxDose: d.maxDose, dosesPerDay: d.dosesPerDay,
   })));
 }
 
@@ -236,6 +246,8 @@ export function cleanPhases(phases: ProtocolPhase[]): ProtocolPhase[] {
     drugs: ph.drugs.filter((d) => d.drug.trim()).map((d) => ({
       ...d,
       drug: d.drug.trim(),
+      // How the dose is calculated follows from its unit
+      doseFormula: formulaForUnit(d.unit) ?? d.doseFormula,
       days: [...new Set(d.days)].sort((a, b) => a - b),
       doseLevels: d.doseLevels?.filter((l) => l.dose > 0),
       overrides: d.overrides?.filter((o) => o.cycles.length && (o.omit || o.dose != null || o.days?.length || o.infusionDurationMin != null || o.unit || o.note)),
@@ -257,22 +269,25 @@ export function setCycleOverride(
 
 // ── "1-4, 8" ⇄ [1,2,3,4,8] ─────────────────────────────────────────────────
 
-export function parseNumberList(input: string): number[] {
+/**
+ * "1-4, 8" → [1, 2, 3, 4, 8]; '' → []. Undefined when any part is unclear, so a
+ * treatment day is never dropped without the user noticing.
+ */
+export function parseNumberList(input: string): number[] | undefined {
   const out = new Set<number>();
-  for (const part of input.split(/[,\s]+/).filter(Boolean)) {
-    const m = part.match(/^(\d+)\s*[-–]\s*(\d+)$/);
-    if (m) {
-      const [a, b] = [Number(m[1]), Number(m[2])].sort((x, y) => x - y);
-      for (let i = a; i <= b && i - a < 400; i++) out.add(i);
-    } else if (/^\d+$/.test(part) && Number(part) > 0) {
-      out.add(Number(part));
-    }
+  // "1 - 4" is one range, not three entries
+  for (const part of input.replace(/\s*[-–—]\s*/g, '-').split(/[,;\s]+/).filter(Boolean)) {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) return undefined;
+    const [a, b] = [Number(m[1]), Number(m[2] ?? m[1])].sort((x, y) => x - y) as [number, number];
+    if (a < 1 || b > 400) return undefined;
+    for (let i = a; i <= b; i++) out.add(i);
   }
   return [...out].sort((a, b) => a - b);
 }
 
 export function formatNumberList(nums: number[]): string {
-  const sorted = [...new Set(nums)].sort((a, b) => a - b);
+  const sorted = [...new Set(nums)].filter(Number.isFinite).sort((a, b) => a - b);
   const parts: string[] = [];
   for (let i = 0; i < sorted.length; i++) {
     let j = i;

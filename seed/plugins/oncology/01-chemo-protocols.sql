@@ -92,7 +92,7 @@ VALUES
  'Single-agent capecitabine for metastatic or adjuvant use in HER2- breast cancer after anthracycline and taxane.',
  'Breast Cancer', 'palliative',
  '[
-   {"drug":"Capecitabine","dose":1250,"unit":"mg/m²","route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14],"doseFormula":"bsa"}
+   {"drug":"Capecitabine","dose":1250,"unit":"mg/m²","dosesPerDay":2,"route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14],"doseFormula":"bsa"}
  ]'::jsonb,
  6, 21,
  '[]'::jsonb,
@@ -194,7 +194,7 @@ VALUES
  'Colorectal Cancer', 'palliative',
  '[
    {"drug":"Oxaliplatin","dose":130,"unit":"mg/m²","route":"IV","day":1,"doseFormula":"bsa","infusionDurationMin":120,"diluent":"D5W 250 mL"},
-   {"drug":"Capecitabine","dose":1000,"unit":"mg/m²","route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14],"doseFormula":"bsa"}
+   {"drug":"Capecitabine","dose":1000,"unit":"mg/m²","dosesPerDay":2,"route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14],"doseFormula":"bsa"}
  ]'::jsonb,
  8, 21,
  '["Ondansetron 8 mg IV before oxaliplatin","Dexamethasone 8 mg IV before oxaliplatin"]'::jsonb,
@@ -374,7 +374,7 @@ VALUES
  '[
    {"drug":"Epirubicin","dose":50,"unit":"mg/m²","route":"IV","day":1,"doseFormula":"bsa","infusionDurationMin":15},
    {"drug":"Oxaliplatin","dose":130,"unit":"mg/m²","route":"IV","day":1,"doseFormula":"bsa","infusionDurationMin":120,"diluent":"D5W 250 mL"},
-   {"drug":"Capecitabine","dose":625,"unit":"mg/m²","route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21],"doseFormula":"bsa"}
+   {"drug":"Capecitabine","dose":625,"unit":"mg/m²","dosesPerDay":2,"route":"PO","day":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21],"doseFormula":"bsa"}
  ]'::jsonb,
  6, 21,
  '["Ondansetron 8 mg IV 30 min before","Dexamethasone 8 mg IV 30 min before"]'::jsonb,

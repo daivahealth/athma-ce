@@ -9,6 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FormActions, FormField, FormSection } from '@/components/forms/form-layout';
@@ -44,10 +45,10 @@ export default function NewProtocolPage() {
   const phaseErrors = validatePhases(cleanPhases(phases));
   const isValid = code && name && cancerType && intent;
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
     if (phaseErrors.length) { setShowErrors(true); return; }
-    await createProtocol.mutateAsync({
+    createProtocol.mutate({
       code,
       name,
       description: description || undefined,
@@ -59,8 +60,7 @@ export default function NewProtocolPage() {
       supportiveCare: supportiveCare.filter(Boolean),
       hydration: hydration.filter((h) => h.fluid),
       labPrerequisites: labPrerequisites.filter((l) => l.test && l.parameter),
-    } as Parameters<typeof createProtocol.mutateAsync>[0]);
-    back();
+    } as Parameters<typeof createProtocol.mutate>[0], { onSuccess: back });
   };
 
   const header = (
@@ -260,6 +260,7 @@ export default function NewProtocolPage() {
           ))}
         </FormSection>
 
+        <FormError error={createProtocol.error} />
         <FormActions onCancel={back} busy={createProtocol.isPending}>
           <Button onClick={handleSubmit} disabled={!isValid || createProtocol.isPending} className="gap-2">
             <Save className="h-4 w-4" />

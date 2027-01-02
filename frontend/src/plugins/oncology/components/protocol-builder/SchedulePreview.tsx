@@ -5,13 +5,15 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
 import type { ProtocolPhase } from '@/plugins/oncology/types';
-import { buildRelativeSchedule, scheduleLengthDays } from '@/plugins/oncology/lib/protocol-phases';
+import { buildRelativeSchedule } from '@/plugins/oncology/lib/protocol-phases';
 import { phaseAccent } from './phase-colors';
 
 interface Props {
   phases: ProtocolPhase[];
   /** Controlled start date (YYYY-MM-DD); hides the sample-date input. */
   startDate?: string;
+  /** Show only the first cycles, when a care plan asks for fewer than the protocol defines. */
+  maxCycles?: number;
 }
 
 const addDays = (iso: string, n: number) => {
@@ -25,12 +27,15 @@ const fmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric
  * shows calendar dates (preview only — the patient schedule is created from
  * the care plan).
  */
-export function SchedulePreview({ phases, startDate }: Props) {
-  const days = useMemo(() => buildRelativeSchedule(phases), [phases]);
+export function SchedulePreview({ phases, startDate, maxCycles }: Props) {
+  const days = useMemo(
+    () => buildRelativeSchedule(phases).filter((d) => !maxCycles || d.cycle <= maxCycles), [phases, maxCycles],
+  );
   const [sampleStart, setStart] = useState('');
   const start = startDate ?? sampleStart;
   const startId = useId();
-  const length = scheduleLengthDays(phases);
+  const cycleLengths = phases.flatMap((ph) => Array<number>(ph.cycles || 0).fill(ph.cycleDurationDays || 0));
+  const length = cycleLengths.slice(0, maxCycles || undefined).reduce((sum, n) => sum + n, 0);
 
   if (!days.length) {
     return <p className="text-sm text-muted-foreground py-6 text-center">Add phases and drugs to see the schedule.</p>;
@@ -78,7 +83,7 @@ export function SchedulePreview({ phases, startDate }: Props) {
                   <li key={drug.lineId} className="flex flex-wrap gap-x-2">
                     <span className="font-medium">{drug.drug}</span>
                     <span className={cn(drug.overridden ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground')}>
-                      {drug.dose} {drug.unit} {drug.route}
+                      {drug.dose} {drug.unit}{(drug.dosesPerDay ?? 1) > 1 ? ` × ${drug.dosesPerDay}/day` : ''} {drug.route}
                       {drug.infusionDurationMin ? ` · ${drug.infusionDurationMin} min` : ''}
                       {drug.diluent ? ` · ${drug.diluent}` : ''}
                     </span>

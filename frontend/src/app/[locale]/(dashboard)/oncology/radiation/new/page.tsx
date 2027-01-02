@@ -24,11 +24,16 @@ import {
 import {
   useCancerDiagnoses,
   useCreateRadiationPrescription,
+  usePrimarySites,
 } from '@/plugins/oncology/hooks/use-oncology';
-import type { CancerDiagnosis } from '@/plugins/oncology/types';
+import { FractionPreview, FractionScheduleFields } from '@/plugins/oncology/components/FractionScheduleFields';
+import { FormError } from '@/plugins/oncology/components/shared';
+import {
+  DEFAULT_PATTERN, TECHNIQUES_BY_MODALITY, doseMismatch, parsePattern, techniqueFits, type SchedulePattern,
+} from '@/plugins/oncology/lib/fraction-schedule';
+import type { CancerDiagnosis, OncologyPrimarySite } from '@/plugins/oncology/types';
 
 const MODALITIES = ['PHOTON', 'ELECTRON', 'PROTON', 'BRACHY'];
-const TECHNIQUES = ['3DCRT', 'IMRT', 'VMAT', 'SBRT', 'SRS', 'ELECTRON', 'HDR', 'LDR'];
 
 /** A patient as `PatientSearchSelect` returns it; only the id is read here. */
 type SearchPatient = { id: string } & Record<string, unknown>;
@@ -41,8 +46,8 @@ export default function NewRadiationPrescriptionPage() {
   const [selectedPatient, setSelectedPatient] = useState<SearchPatient | null>(null);
   const [cancerProfileId, setCancerProfileId] = useState('');
 
-  const [prescriptionNumber, setPrescriptionNumber] = useState('');
   const [treatmentIntent, setTreatmentIntent] = useState('');
+  const [treatmentSiteId, setTreatmentSiteId] = useState('');
   const [laterality, setLaterality] = useState('');
   const [modality, setModality] = useState('');
   const [technique, setTechnique] = useState('');
@@ -51,7 +56,7 @@ export default function NewRadiationPrescriptionPage() {
   const [plannedFractions, setPlannedFractions] = useState('');
   const [concurrentChemo, setConcurrentChemo] = useState(false);
   const [plannedStartDate, setPlannedStartDate] = useState('');
-  const [plannedEndDate, setPlannedEndDate] = useState('');
+  const [pattern, setPattern] = useState<SchedulePattern>(DEFAULT_PATTERN);
   const [prescriptionNotes, setPrescriptionNotes] = useState('');
 
   const { data: diagnosesData, isLoading: diagnosesLoading } = useCancerDiagnoses(
@@ -67,8 +72,38 @@ export default function NewRadiationPrescriptionPage() {
     }
   }, [diagnosesLoading, diagnoses.length, cancerProfileId]);
 
+  const { data: sitesData } = usePrimarySites({ active: 'true' });
+  const sites: OncologyPrimarySite[] = sitesData?.data ?? [];
+  const site = sites.find((x) => x.id === treatmentSiteId);
+
+  // Start from the diagnosed site and side; both can be changed (nodes, metastases)
+  const diagnosisSiteId = sites.find((x) => x.icdo_site_code === selectedDiagnosis?.primary_site_code)?.id;
+  const diagnosisSide = selectedDiagnosis?.laterality?.toUpperCase();
+  useEffect(() => {
+    if (!cancerProfileId) return;
+    setTreatmentSiteId(diagnosisSiteId ?? '');
+    setLaterality(['LEFT', 'RIGHT', 'BILATERAL', 'MIDLINE'].includes(diagnosisSide ?? '') ? diagnosisSide! : '');
+  }, [cancerProfileId, diagnosisSiteId, diagnosisSide]);
+
+  const techniques = TECHNIQUES_BY_MODALITY[modality] ?? [];
+  const changeModality = (m: string) => {
+    setModality(m);
+    if (technique && !techniqueFits(m, technique)) setTechnique('');
+  };
+
+  const total = Number(totalDoseGy);
+  const perFraction = Number(dosePerFractionGy);
+  const fractions = Number(plannedFractions);
+  const mismatch = total > 0 && perFraction > 0 && fractions > 0 ? doseMismatch(total, perFraction, fractions) : undefined;
+
   const createPrescription = useCreateRadiationPrescription();
-  const isValid = selectedPatient && treatmentIntent && modality && totalDoseGy && dosePerFractionGy && plannedStartDate;
+  const missing = [
+    !cancerProfileId && 'cancer diagnosis', !treatmentIntent && 'intent', !treatmentSiteId && 'treatment site',
+    site?.laterality_applicable && !laterality && 'laterality', !modality && 'modality', !(total > 0) && 'total dose',
+    !(perFraction > 0) && 'dose per fraction', !(Number.isInteger(fractions) && fractions >= 1 && fractions <= 100) && 'number of fractions (1 to 100)',
+    !plannedStartDate && 'start date', parsePattern(pattern).errors.length > 0 && 'treatment days',
+  ].filter(Boolean);
+  const isValid = !!selectedPatient && !missing.length && !mismatch;
 
   const handleSelectPatient = (p: SearchPatient) => { setSelectedPatient(p); setCancerProfileId(''); };
   const handleClearPatient = () => { setSelectedPatient(null); setCancerProfileId(''); };
@@ -79,33 +114,31 @@ export default function NewRadiationPrescriptionPage() {
     if (total > 0 && perFx > 0) setPlannedFractions(String(Math.round(total / perFx)));
   };
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    const rx = await createPrescription.mutateAsync({
+    createPrescription.mutate({
       patientId: selectedPatient.id,
-      encounterId: selectedPatient.id,
-      cancerProfileId: cancerProfileId || undefined,
-      prescriptionNumber: prescriptionNumber || undefined,
+      cancerProfileId,
       treatmentIntent,
-      laterality: laterality || undefined,
+      treatmentSiteId,
+      laterality: site?.laterality_applicable ? laterality : undefined,
       modality,
       technique: technique || undefined,
-      totalDoseGy: parseFloat(totalDoseGy),
-      dosePerFractionGy: parseFloat(dosePerFractionGy),
-      plannedFractions: plannedFractions ? parseInt(plannedFractions, 10) : undefined,
+      totalDoseGy: total,
+      dosePerFractionGy: perFraction,
+      plannedFractions: fractions,
       concurrentChemo,
       plannedStartDate,
-      plannedEndDate: plannedEndDate || undefined,
+      schedulePattern: pattern,
       prescriptionNotes: prescriptionNotes || undefined,
-    });
-    router.push(`/${params.locale}/oncology/radiation/${rx.id}`);
+    }, { onSuccess: (rx) => router.push(`/${params.locale}/oncology/radiation/${rx.id}`) });
   };
 
   return (
     <div className="space-y-6 page-transition">
       <PageHeader
         title="New Radiation Prescription"
-        subtitle="Create a new radiation therapy prescription"
+        subtitle="Saved as a draft; a second clinician must approve it"
         icon={Radiation}
         breadcrumb={
           <Breadcrumb items={[{ href: `/${params.locale}/oncology/radiation`, label: 'Radiation Oncology' }, { label: 'New' }]} />
@@ -119,17 +152,13 @@ export default function NewRadiationPrescriptionPage() {
           <PatientContextCard patient={patientFromSearch(selectedPatient)} onChange={handleClearPatient} />
         )}
 
-        {/* Cancer diagnosis is optional here; the picker only shows when there is more than one to choose from */}
-        {selectedPatient && !cancerProfileId && diagnoses.length > 1 && (
-          <div className="space-y-2">
-            <DiagnosisPickerCard
-              diagnoses={diagnoses}
-              loading={diagnosesLoading}
-              onPick={setCancerProfileId}
-              onAddNew={() => router.push(`/${params.locale}/oncology/registry/new`)}
-            />
-            <p className="text-xs italic text-muted-foreground">Cancer diagnosis is optional — skip to proceed.</p>
-          </div>
+        {selectedPatient && !cancerProfileId && (
+          <DiagnosisPickerCard
+            diagnoses={diagnoses}
+            loading={diagnosesLoading}
+            onPick={setCancerProfileId}
+            onAddNew={() => router.push(`/${params.locale}/oncology/registry/new`)}
+          />
         )}
 
         {selectedDiagnosis && (
@@ -139,9 +168,9 @@ export default function NewRadiationPrescriptionPage() {
           />
         )}
 
-        {selectedPatient && (
+        {selectedPatient && cancerProfileId && (
           <>
-            <FormSection icon={Target} title="Treatment Intent" description="Why the course is given and which side is treated">
+            <FormSection icon={Target} title="Intent & Site" description="Why the course is given, and what is treated">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <FormField id="treatmentIntent" label="Intent" required>
                   <Select value={treatmentIntent || '__none'} onValueChange={(v) => setTreatmentIntent(v === '__none' ? '' : v)}>
@@ -155,27 +184,36 @@ export default function NewRadiationPrescriptionPage() {
                     </SelectContent>
                   </Select>
                 </FormField>
-                <FormField id="laterality" label="Laterality">
-                  <Select value={laterality || '__none'} onValueChange={(v) => setLaterality(v === '__none' ? '' : v)}>
-                    <SelectTrigger id="laterality"><SelectValue placeholder="Select..." /></SelectTrigger>
+                <FormField id="treatmentSite" label="Treatment Site" required>
+                  <Select value={treatmentSiteId || '__none'} onValueChange={(v) => setTreatmentSiteId(v === '__none' ? '' : v)}>
+                    <SelectTrigger id="treatmentSite"><SelectValue placeholder="Select site..." /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="__none">— Not applicable —</SelectItem>
-                      <SelectItem value="LEFT">Left</SelectItem>
-                      <SelectItem value="RIGHT">Right</SelectItem>
-                      <SelectItem value="BILATERAL">Bilateral</SelectItem>
+                      <SelectItem value="__none">— Select —</SelectItem>
+                      {sites.map((x) => <SelectItem key={x.id} value={x.id}>{x.icdo_site_name} ({x.icdo_site_code})</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </FormField>
-                <FormField id="prescriptionNumber" label="Prescription #">
-                  <Input id="prescriptionNumber" placeholder="e.g. RX-2024-001" value={prescriptionNumber} onChange={(e) => setPrescriptionNumber(e.target.value)} />
-                </FormField>
+                {site?.laterality_applicable && (
+                  <FormField id="laterality" label="Laterality" required>
+                    <Select value={laterality || '__none'} onValueChange={(v) => setLaterality(v === '__none' ? '' : v)}>
+                      <SelectTrigger id="laterality"><SelectValue placeholder="Select..." /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none">— Select —</SelectItem>
+                        <SelectItem value="LEFT">Left</SelectItem>
+                        <SelectItem value="RIGHT">Right</SelectItem>
+                        <SelectItem value="BILATERAL">Bilateral</SelectItem>
+                        <SelectItem value="MIDLINE">Midline</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </FormField>
+                )}
               </div>
             </FormSection>
 
             <FormSection icon={Radiation} title="Modality & Technique" description="Beam type and delivery technique">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <FormField id="modality" label="Modality" required>
-                  <Select value={modality || '__none'} onValueChange={(v) => setModality(v === '__none' ? '' : v)}>
+                  <Select value={modality || '__none'} onValueChange={(v) => changeModality(v === '__none' ? '' : v)}>
                     <SelectTrigger id="modality"><SelectValue placeholder="Select modality..." /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__none">— Select —</SelectItem>
@@ -184,11 +222,11 @@ export default function NewRadiationPrescriptionPage() {
                   </Select>
                 </FormField>
                 <FormField id="technique" label="Technique">
-                  <Select value={technique || '__none'} onValueChange={(v) => setTechnique(v === '__none' ? '' : v)}>
+                  <Select value={technique || '__none'} disabled={!modality} onValueChange={(v) => setTechnique(v === '__none' ? '' : v)}>
                     <SelectTrigger id="technique"><SelectValue placeholder="Select technique..." /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__none">— Select —</SelectItem>
-                      {TECHNIQUES.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                      {techniques.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </FormField>
@@ -215,16 +253,16 @@ export default function NewRadiationPrescriptionPage() {
                     onBlur={calcFractions}
                   />
                 </FormField>
-                <FormField id="plannedFractions" label={<>Planned Fractions <span className="text-xs text-muted-foreground">auto-calculated</span></>}>
+                <FormField id="plannedFractions" label="Fractions" required>
                   <Input
                     id="plannedFractions"
-                    type="number" placeholder="Auto-calculated"
+                    type="number" min={1} max={100} placeholder="From total and dose per fraction"
                     value={plannedFractions}
                     onChange={(e) => setPlannedFractions(e.target.value)}
-                    className={plannedFractions ? 'bg-muted/30' : ''}
                   />
                 </FormField>
               </div>
+              {mismatch && <p role="alert" className="text-sm text-destructive">{mismatch}. Correct the dose or the number of fractions.</p>}
               <div className="flex items-center gap-2">
                 <input
                   type="checkbox" id="concurrentChemo"
@@ -241,10 +279,9 @@ export default function NewRadiationPrescriptionPage() {
                 <FormField id="plannedStartDate" label="Planned Start Date" required>
                   <Input id="plannedStartDate" type="date" className={FIELD_CONTROL} value={plannedStartDate} onChange={(e) => setPlannedStartDate(e.target.value)} />
                 </FormField>
-                <FormField id="plannedEndDate" label="Planned End Date">
-                  <Input id="plannedEndDate" type="date" className={FIELD_CONTROL} value={plannedEndDate} onChange={(e) => setPlannedEndDate(e.target.value)} />
-                </FormField>
               </div>
+              <FractionScheduleFields value={pattern} onChange={setPattern} />
+              <FractionPreview startDate={plannedStartDate} count={fractions} dosePerFraction={perFraction} pattern={pattern} />
               <FormField id="prescriptionNotes" label="Prescription Notes">
                 <Textarea
                   id="prescriptionNotes"
@@ -256,6 +293,8 @@ export default function NewRadiationPrescriptionPage() {
               </FormField>
             </FormSection>
 
+            {missing.length > 0 && <p className="text-xs text-muted-foreground">Still needed: {missing.join(', ')}.</p>}
+            <FormError error={createPrescription.error} fallback="The prescription could not be saved. Try again." />
             <FormActions onCancel={back} busy={createPrescription.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createPrescription.isPending} className="gap-2">
                 <Save className="h-4 w-4" />

@@ -18,7 +18,8 @@ import {
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 import { useTreatmentPlan, useTreatmentPlanActions } from '@/plugins/oncology/hooks/use-oncology';
-import { LoadingState, StatusBadge } from '@/plugins/oncology/components/shared';
+import { ReasonDialog } from '@/plugins/oncology/components/ReasonDialog';
+import { FormError, LoadingState, StatusBadge } from '@/plugins/oncology/components/shared';
 import { DaySheet } from '@/plugins/oncology/components/treatment-schedule/DaySheet';
 import { phaseAccent } from '@/plugins/oncology/components/protocol-builder/phase-colors';
 import { ToneBadge } from '@/components/ui/tone-badge';
@@ -26,15 +27,14 @@ import { phaseTone } from '@/plugins/oncology/lib/oncology-tone';
 import { formatDate, formatDayMonthYear, formatDose, formatShortDate, isWeekend, todayIso } from '@/plugins/oncology/lib/treatment-day';
 import type { TreatmentCycle, TreatmentDay, TreatmentPlan } from '@/plugins/oncology/types';
 
-const errorText = (e: unknown) =>
-  (e as { response?: { data?: { message?: string } } })?.response?.data?.message ?? (e as Error)?.message;
-
 export default function TreatmentPlanPage() {
   const params = useParams() as { locale: string; id: string };
   const router = useRouter();
   const { data: plan, isLoading } = useTreatmentPlan(params.id);
   const actions = useTreatmentPlanActions(params.id);
   const [openDayId, setOpenDayId] = useState<string | null>(null);
+  const [planChange, setPlanChange] = useState<'on_hold' | 'cancelled' | null>(null);
+  const [dayChange, setDayChange] = useState<{ day: TreatmentDay; status: 'held' | 'skipped' } | null>(null);
 
   const daysByCycle = useMemo(() => {
     const map = new Map<number, TreatmentDay[]>();
@@ -52,6 +52,9 @@ export default function TreatmentPlanPage() {
   const editable = plan.status === 'active';
   const lastError = [actions.update, actions.delayCycle, actions.setDoseLevel, actions.updateDay, actions.createOrder]
     .find((m) => m.isError)?.error;
+  const askPlan = (status: 'on_hold' | 'cancelled') => { actions.update.reset(); setPlanChange(status); };
+  const changePlan = (status: string) =>
+    (status === 'on_hold' || status === 'cancelled' ? askPlan(status) : actions.update.mutate({ status }));
 
   return (
     <div className="space-y-6">
@@ -72,13 +75,28 @@ export default function TreatmentPlanPage() {
         </Button>
       </div>
 
-      {lastError && (
-        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
-          {errorText(lastError)}
-        </div>
-      )}
+      {!planChange && !dayChange && <FormError error={lastError} />}
+      <ReasonDialog
+        open={!!planChange} onClose={() => { setPlanChange(null); actions.update.reset(); }}
+        title={planChange === 'on_hold' ? 'Put this schedule on hold' : 'Cancel this schedule'}
+        description={planChange === 'on_hold' ? 'Its open orders are held too.' : 'Its remaining days and open orders are cancelled too. This cannot be undone.'}
+        confirmLabel={planChange === 'on_hold' ? 'Put on Hold' : 'Cancel Schedule'} destructive={planChange === 'cancelled'}
+        busy={actions.update.isPending} error={actions.update.error}
+        onConfirm={(statusReason) => {
+          if (planChange) actions.update.mutate({ status: planChange, statusReason }, { onSuccess: () => setPlanChange(null) });
+        }}
+      />
+      <ReasonDialog
+        open={!!dayChange} onClose={() => { setDayChange(null); actions.updateDay.reset(); }}
+        title={dayChange ? `${dayChange.status === 'held' ? 'Hold' : 'Skip'} C${dayChange.day.cycle_number} D${dayChange.day.cycle_day}` : ''}
+        confirmLabel={dayChange?.status === 'held' ? 'Hold Day' : 'Skip Day'} placeholder="e.g. ANC 900, platelets 60"
+        busy={actions.updateDay.isPending} error={actions.updateDay.error}
+        onConfirm={(reason) => {
+          if (dayChange) actions.updateDay.mutate({ dayId: dayChange.day.id, status: dayChange.status, reason }, { onSuccess: () => setDayChange(null) });
+        }}
+      />
 
-      <PlanSummary plan={plan} onStatus={(status) => actions.update.mutate({ status })} busy={actions.update.isPending}
+      <PlanSummary plan={plan} onStatus={changePlan} busy={actions.update.isPending}
         onMeasures={(m) => actions.update.mutate(m)} />
 
       <div className="space-y-4">
@@ -93,7 +111,10 @@ export default function TreatmentPlanPage() {
             onOpenDay={setOpenDayId}
             onDelay={(days, reason) => actions.delayCycle.mutate({ cycleNumber: cycle.cycle_number, days, reason })}
             onDoseLevel={(doseLevel, applyToLaterCycles) => actions.setDoseLevel.mutate({ cycleNumber: cycle.cycle_number, doseLevel, applyToLaterCycles })}
-            onDayStatus={(dayId, status) => actions.updateDay.mutate({ dayId, status })}
+            onDayStatus={(day, status) => {
+              if (status === 'planned') actions.updateDay.mutate({ dayId: day.id, status });
+              else { actions.updateDay.reset(); setDayChange({ day, status }); }
+            }}
             onCreateOrder={(dayId) => actions.createOrder.mutate(dayId)}
             busy={actions.delayCycle.isPending || actions.setDoseLevel.isPending || actions.updateDay.isPending || actions.createOrder.isPending}
           />
@@ -172,11 +193,14 @@ function PlanSummary({ plan, onStatus, onMeasures, busy }: {
               <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditing((e) => !e)}>Update measurements</Button>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => onStatus('on_hold')}>Put on hold</Button>
               <Button size="sm" variant="outline" disabled={busy} onClick={() => onStatus('completed')}>Mark completed</Button>
-              <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => { if (window.confirm('Cancel this treatment plan?')) onStatus('cancelled'); }}>Cancel plan</Button>
+              <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => onStatus('cancelled')}>Cancel plan</Button>
             </>
           )}
           {plan.status === 'on_hold' && (
-            <Button size="sm" disabled={busy} onClick={() => onStatus('active')}>Resume plan</Button>
+            <>
+              <Button size="sm" disabled={busy} onClick={() => onStatus('active')}>Resume plan</Button>
+              <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => onStatus('cancelled')}>Cancel plan</Button>
+            </>
           )}
         </div>
         {editing && (
@@ -196,7 +220,7 @@ function PlanSummary({ plan, onStatus, onMeasures, busy }: {
             <Field label="Weight (kg)" value={weight} onChange={setWeight} />
             <Field label="CrCl (mL/min)" value={crcl} onChange={setCrcl} />
             <Button type="submit" size="sm" disabled={busy}>Recalculate doses</Button>
-            <p className="text-xs text-muted-foreground basis-full">Only days that are not yet ordered or given are re-dosed.</p>
+            <p className="text-xs text-muted-foreground basis-full">Doses are recalculated for days not yet given and for orders not yet approved. Approved orders keep their doses.</p>
           </form>
         )}
       </CardContent>
@@ -230,9 +254,9 @@ interface CycleCardProps {
   locale: string;
   busy: boolean;
   onOpenDay: (id: string) => void;
-  onDelay: (days: number, reason?: string) => void;
+  onDelay: (days: number, reason: string) => void;
   onDoseLevel: (level: number, applyToLater: boolean) => void;
-  onDayStatus: (dayId: string, status: string) => void;
+  onDayStatus: (day: TreatmentDay, status: 'held' | 'skipped' | 'planned') => void;
   onCreateOrder: (dayId: string) => void;
 }
 
@@ -289,17 +313,17 @@ function CycleCard({
         {delayOpen && (
           <form
             className="mt-3 flex flex-wrap items-end gap-3 rounded-md bg-muted/40 p-3"
-            onSubmit={(e) => { e.preventDefault(); onDelay(parseInt(delayDays, 10), reason || undefined); setDelayOpen(false); setReason(''); }}
+            onSubmit={(e) => { e.preventDefault(); onDelay(parseInt(delayDays, 10), reason.trim()); setDelayOpen(false); setReason(''); }}
           >
             <label className="space-y-1">
               <span className="text-xs">Delay by (days)</span>
               <Input className="h-8 w-24" type="number" min={1} max={90} value={delayDays} onChange={(e) => setDelayDays(e.target.value)} />
             </label>
             <label className="space-y-1 flex-1 min-w-[200px]">
-              <span className="text-xs">Reason</span>
+              <span className="text-xs">Reason *</span>
               <Input className="h-8" value={reason} placeholder="e.g. ANC 900 — count recovery" onChange={(e) => setReason(e.target.value)} />
             </label>
-            <Button type="submit" size="sm" disabled={busy || !(parseInt(delayDays, 10) >= 1)}>Delay cycle {cycle.cycle_number} and later</Button>
+            <Button type="submit" size="sm" disabled={busy || !reason.trim() || !(parseInt(delayDays, 10) >= 1)}>Delay cycle {cycle.cycle_number} and later</Button>
           </form>
         )}
       </CardHeader>
@@ -324,6 +348,7 @@ function CycleCard({
                       {i.drug} <span className="font-medium whitespace-nowrap">{formatDose(i)}</span>
                     </span>
                   ))}
+                  {d.status_reason && <span className="text-xs text-muted-foreground">{d.status_reason}</span>}
                   {warn && <span className="text-xs text-amber-700 dark:text-amber-400">needs attention</span>}
                 </div>
                 <div className="flex items-center gap-1">
@@ -347,9 +372,9 @@ function CycleCard({
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        {d.status !== 'held' && <DropdownMenuItem onClick={() => onDayStatus(d.id, 'held')}>Hold this day</DropdownMenuItem>}
-                        {d.status !== 'skipped' && <DropdownMenuItem onClick={() => onDayStatus(d.id, 'skipped')}>Skip (omit) this day</DropdownMenuItem>}
-                        {d.status !== 'planned' && <DropdownMenuItem onClick={() => onDayStatus(d.id, 'planned')}>Restore to planned</DropdownMenuItem>}
+                        {d.status !== 'held' && <DropdownMenuItem onClick={() => onDayStatus(d, 'held')}>Hold this day</DropdownMenuItem>}
+                        {d.status !== 'skipped' && <DropdownMenuItem onClick={() => onDayStatus(d, 'skipped')}>Skip (omit) this day</DropdownMenuItem>}
+                        {d.status !== 'planned' && <DropdownMenuItem onClick={() => onDayStatus(d, 'planned')}>Restore to planned</DropdownMenuItem>}
                       </DropdownMenuContent>
                     </DropdownMenu>
                   )}

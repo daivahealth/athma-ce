@@ -210,9 +210,9 @@ INSERT INTO plugin_oncology.tumor_staging (
   notes, created_at, updated_at
 ) VALUES
 ('a0000002-0000-4000-8000-000000000001','11111111-1111-1111-1111-111111111111','d0000001-0000-4000-8000-000000000001','7bc65ec5-ef2f-5a36-b575-7978ce5e59c0','e0000001-0000-4000-8000-000000000004','6d2df89a-3f81-5338-b197-373d347031db',
- 'AJCC','8th','clinical','III','cT3','cN1','cM0','Sigmoid colon','G2','Adenocarcinoma','2021-03-20','active','Clinical staging from CT + colonoscopy prior to resection.',NOW(),NOW()),
+ 'AJCC TNM','8th','clinical','III','3','1','0','Sigmoid colon','G2','Adenocarcinoma','2021-03-20','active','Clinical staging from CT + colonoscopy prior to resection.',NOW(),NOW()),
 ('a0000002-0000-4000-8000-000000000002','11111111-1111-1111-1111-111111111111','d0000001-0000-4000-8000-000000000001','7bc65ec5-ef2f-5a36-b575-7978ce5e59c0',uuid_from_text('encounter-john-smith-post-op-followup'),'e761d1dc-1d77-5499-bd12-b077276934a7',
- 'AJCC','8th','pathologic','IIIB','pT3','pN1','pM0','Sigmoid colon','G2','Adenocarcinoma','2021-04-09','active','Pathologic staging after sigmoid colectomy: 2 of 16 nodes positive.',NOW(),NOW());
+ 'AJCC TNM','8th','pathological','IIIB','3','1','0','Sigmoid colon','G2','Adenocarcinoma','2021-04-09','active','Pathologic staging after sigmoid colectomy: 2 of 16 nodes positive.',NOW(),NOW());
 
 INSERT INTO plugin_oncology.tumor_board_cases (
   id, tenant_id, patient_id, cancer_diagnosis_id, staging_id, meeting_date,
@@ -591,7 +591,7 @@ VALUES
    'Clinical staging — cT3 N1 M0 (Stage III)',
    'AJCC 8th ed. clinical stage III based on staging CT chest/abdomen/pelvis.',
    'tumor_staging', 'a0000002-0000-4000-8000-000000000001',
-   jsonb_build_object('stagingSystem','AJCC8','stageGroup','III','tCategory','cT3','nCategory','N1','mCategory','M0'),
+   jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','III','tCategory','3','nCategory','1','mCategory','0'),
    'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
 
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', '7bc65ec5-ef2f-5a36-b575-7978ce5e59c0', 'd0000001-0000-4000-8000-000000000001', 'tumor_board', TIMESTAMPTZ '2021-03-19 14:00+00',
@@ -626,7 +626,7 @@ VALUES
    'Pathologic staging — pT3 N1 M0 (Stage IIIB)',
    'Post-operative AJCC 8th ed. pathologic stage IIIB.',
    'tumor_staging', 'a0000002-0000-4000-8000-000000000002',
-   jsonb_build_object('stagingSystem','AJCC8','stageGroup','IIIB','tCategory','pT3','nCategory','N1','mCategory','M0'),
+   jsonb_build_object('stagingSystem','AJCC TNM','stageGroup','IIIB','tCategory','3','nCategory','1','mCategory','0'),
    'info', '6d2df89a-3f81-5338-b197-373d347031db', NOW()),
 
   (gen_random_uuid(), '11111111-1111-1111-1111-111111111111', '7bc65ec5-ef2f-5a36-b575-7978ce5e59c0', 'd0000001-0000-4000-8000-000000000001', 'response_assessment', TIMESTAMPTZ '2021-11-01 10:00+00',

@@ -1,4 +1,8 @@
+import { calculateDose, roundDose, type PatientMeasures } from './dosing';
 import type { ProtocolPhase, ProtocolPhaseDrug } from './protocol-phases';
+import { OncologyRuleError } from './status-rules';
+
+export { calculateDose, mostellerBsa, resolveBsa, type PatientMeasures } from './dosing';
 
 // Patient treatment schedule generation (pure functions — no DB access).
 // A treatment plan snapshots the protocol; every treatment day carries the
@@ -16,12 +20,13 @@ export interface ProtocolSnapshot {
   emetogenicRisk?: string | null;
 }
 
-export interface PatientMeasures {
-  heightCm?: number | null;
-  weightKg?: number | null;
-  bsa?: number | null;
-  creatinineClearance?: number | null;
-}
+/** Snapshot of a protocol row (as returned by normalizeProtocolRow). */
+export const snapshotOf = (protocol: Record<string, any>): ProtocolSnapshot => ({
+  id: protocol.id, code: protocol.code, name: protocol.name, phases: protocol.phases,
+  premedications: protocol.premedications ?? [], supportiveCare: protocol.supportive_care ?? [],
+  hydration: protocol.hydration ?? [], labPrerequisites: protocol.lab_prerequisites ?? [],
+  emetogenicRisk: protocol.emetogenic_risk ?? null,
+});
 
 export type TreatmentItemKind = 'lab' | 'premed' | 'hydration' | 'chemo' | 'supportive';
 
@@ -38,8 +43,13 @@ export interface TreatmentItem {
   doseFormula?: string;
   doseLevel?: number;
   levelDose?: number; // dose after dose level, in protocol units
-  calculatedDose?: number | null; // patient dose
+  calculatedDose?: number | null; // patient dose per administration
   calculatedUnit?: string;
+  calculation?: string; // how calculatedDose was worked out
+  dosesPerDay?: number; // more than one dose on the day (2 = twice daily)
+  dailyDose?: number | null; // calculatedDose × dosesPerDay
+  adjustmentPercent?: number; // manual reduction on the order, % of the calculated dose
+  adjustmentReason?: string;
   route?: string;
   infusionDurationMin?: number;
   diluent?: string;
@@ -73,17 +83,6 @@ export function addDays(isoDate: string, days: number): string {
 
 // ── Dosing ─────────────────────────────────────────────────────────────────
 
-/** Mosteller BSA (m²). */
-export function mostellerBsa(heightCm: number, weightKg: number): number {
-  return Math.round(Math.sqrt((heightCm * weightKg) / 3600) * 100) / 100;
-}
-
-export function resolveBsa(m: PatientMeasures): number | null {
-  if (m.bsa && m.bsa > 0) return Number(m.bsa);
-  if (m.heightCm && m.weightKg) return mostellerBsa(Number(m.heightCm), Number(m.weightKg));
-  return null;
-}
-
 /**
  * Dose for a dose level: the drug's predefined level dose. A drug with no dose
  * levels at all is not dose-reduced (e.g. trastuzumab); one that defines other
@@ -96,43 +95,15 @@ export function doseForLevel(line: Pick<ProtocolPhaseDrug, 'doseLevels'>, baseDo
   return { dose: baseDose, warning: `No dose level ${level} defined — full dose used` };
 }
 
-const round = (n: number) => (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10);
-
-/**
- * Patient dose from a protocol dose. AUC uses Calvert (AUC × (CrCl + 25)),
- * with CrCl capped at 125 mL/min.
- */
-export function calculateDose(
-  dose: number, unit: string, formula: string, m: PatientMeasures, maxDose?: number,
-): { dose: number | null; unit: string; capped?: boolean; warning?: string } {
-  const outUnit = unit.startsWith('units') ? 'units' : 'mg';
-  let value: number | null = null;
-  let warning: string | undefined;
-  if (formula === 'bsa') {
-    const bsa = resolveBsa(m);
-    if (bsa) value = dose * bsa; else warning = 'BSA unavailable';
-  } else if (formula === 'weight') {
-    if (m.weightKg) value = dose * Number(m.weightKg); else warning = 'Weight unavailable';
-  } else if (formula === 'auc') {
-    if (m.creatinineClearance) value = dose * (Math.min(Number(m.creatinineClearance), 125) + 25);
-    else warning = 'CrCl needed for Calvert (AUC) dosing';
-  } else {
-    value = dose;
-    return { dose: round(value), unit };
-  }
-  if (value == null) return { dose: null, unit: outUnit, warning };
-  if (maxDose && outUnit === 'mg' && value > maxDose) return { dose: maxDose, unit: outUnit, capped: true };
-  return { dose: round(value), unit: outUnit };
-}
-
 // ── Schedule ───────────────────────────────────────────────────────────────
 
-export function planCycles(phases: ProtocolPhase[], startDate: string): PlannedCycle[] {
+/** `maxCycles` limits the schedule to the cycles the care plan asks for. */
+export function planCycles(phases: ProtocolPhase[], startDate: string, maxCycles = Infinity): PlannedCycle[] {
   const cycles: PlannedCycle[] = [];
   let n = 1;
   let start = startDate;
   phases.forEach((ph, phaseIndex) => {
-    for (let pc = 1; pc <= ph.cycles; pc++) {
+    for (let pc = 1; pc <= ph.cycles && n <= maxCycles; pc++) {
       cycles.push({
         cycleNumber: n++, phaseIndex, phaseName: ph.name, phaseCycle: pc,
         plannedStartDate: start, cycleDurationDays: ph.cycleDurationDays,
@@ -171,6 +142,12 @@ export function treatmentDaysOfCycle(phase: ProtocolPhase, phaseCycle: number): 
   return [...set].sort((a, b) => a - b);
 }
 
+/** Fields for drugs given more than once a day; nothing for once-daily drugs. */
+const dailyDoseOf = (dose: number | null | undefined, dosesPerDay?: number) =>
+  (dosesPerDay && dosesPerDay > 1
+    ? { dosesPerDay, dailyDose: dose == null ? null : Math.round(dose * dosesPerDay * 100) / 100 }
+    : {});
+
 export function buildDayItems(
   snapshot: ProtocolSnapshot, cycle: Pick<PlannedCycle, 'phaseIndex' | 'phaseCycle'>, cycleDay: number,
   measures: PatientMeasures, doseLevel = 0,
@@ -197,11 +174,19 @@ export function buildDayItems(
   }
   for (const { line, dose, unit, note, infusionDurationMin } of drugsOnDay(phase, cycle.phaseCycle, cycleDay)) {
     const lvl = doseForLevel(line, dose, doseLevel);
-    const calc = calculateDose(lvl.dose, unit, line.doseFormula, measures, line.maxDose);
+    const calc = calculateDose(lvl.dose, unit, measures, line.maxDose);
+    // Protocols saved before units were checked can contradict themselves; never guess which half is right
+    if (calc.formula && line.doseFormula && line.doseFormula !== calc.formula) {
+      calc.dose = null;
+      calc.calculation = undefined;
+      calc.capped = undefined;
+      calc.warning = `Protocol lists ${unit} but the ${line.doseFormula} formula — correct the protocol`;
+    }
     items.push({
       kind: 'chemo', sequence: seq++, label: line.drug,
-      drug: line.drug, protocolDose: dose, protocolUnit: unit, doseFormula: line.doseFormula,
+      drug: line.drug, protocolDose: dose, protocolUnit: unit, doseFormula: calc.formula ?? line.doseFormula,
       doseLevel, levelDose: lvl.dose, calculatedDose: calc.dose, calculatedUnit: calc.unit,
+      calculation: calc.calculation, ...dailyDoseOf(calc.dose, line.dosesPerDay),
       route: line.route, infusionDurationMin, diluent: line.diluent,
       capped: calc.capped, note, warning: [lvl.warning, calc.warning].filter(Boolean).join('; ') || undefined,
     });
@@ -217,8 +202,8 @@ export function buildDayItems(
   return items;
 }
 
-export function generateSchedule(snapshot: ProtocolSnapshot, startDate: string, measures: PatientMeasures) {
-  const cycles = planCycles(snapshot.phases, startDate);
+export function generateSchedule(snapshot: ProtocolSnapshot, startDate: string, measures: PatientMeasures, maxCycles?: number) {
+  const cycles = planCycles(snapshot.phases, startDate, maxCycles);
   const days: PlannedDay[] = cycles.flatMap((c) =>
     treatmentDaysOfCycle(snapshot.phases[c.phaseIndex], c.phaseCycle).map((cycleDay) => ({
       cycleNumber: c.cycleNumber,
@@ -230,13 +215,94 @@ export function generateSchedule(snapshot: ProtocolSnapshot, startDate: string, 
   return { cycles, days };
 }
 
+export interface DoseAdjustment {
+  drug: string;
+  adjustmentPercent: number; // % of the full dose to give
+  reason: string;
+  /** 'dose_level' rows record a cycle dose level already applied to the items. */
+  source?: 'dose_level' | undefined;
+}
+
 /** Order dose adjustments (percent of protocol dose) for chemo items below full dose. */
-export function doseAdjustmentsFor(items: TreatmentItem[]) {
+export function doseAdjustmentsFor(items: TreatmentItem[]): DoseAdjustment[] {
   return items
     .filter((i) => i.kind === 'chemo' && i.doseLevel && i.protocolDose && i.levelDose !== i.protocolDose)
     .map((i) => ({
       drug: i.drug!,
       adjustmentPercent: Math.round(((i.levelDose ?? 0) / (i.protocolDose ?? 1)) * 100),
       reason: `Dose level ${i.doseLevel}`,
+      source: 'dose_level' as const,
     }));
 }
+
+// ── Chemo orders ───────────────────────────────────────────────────────────
+
+/** Position of an absolute cycle number in the protocol, or undefined when it is past the last cycle. */
+export function locateCycle(phases: ProtocolPhase[], cycleNumber: number): Pick<PlannedCycle, 'phaseIndex' | 'phaseCycle'> | undefined {
+  let start = 1;
+  for (let phaseIndex = 0; phaseIndex < phases.length; phaseIndex++) {
+    const { cycles } = phases[phaseIndex]!;
+    if (cycleNumber >= start && cycleNumber < start + cycles) return { phaseIndex, phaseCycle: cycleNumber - start + 1 };
+    start += cycles;
+  }
+  return undefined;
+}
+
+/**
+ * What one order gives: only the items due on that cycle and day, dosed for the
+ * patient. Throws when the protocol gives nothing then.
+ */
+export function buildOrderItems(
+  snapshot: ProtocolSnapshot, cycleNumber: number, dayNumber: number, measures: PatientMeasures, doseLevel = 0,
+): TreatmentItem[] {
+  const cycle = locateCycle(snapshot.phases, cycleNumber);
+  if (!cycle) {
+    const total = snapshot.phases.reduce((s, ph) => s + ph.cycles, 0);
+    throw new OncologyRuleError(`${snapshot.name} has ${total} cycle${total === 1 ? '' : 's'}; cycle ${cycleNumber} does not exist`);
+  }
+  const phase = snapshot.phases[cycle.phaseIndex]!;
+  const due = treatmentDaysOfCycle(phase, cycle.phaseCycle);
+  if (!due.includes(dayNumber)) {
+    throw new OncologyRuleError(`${snapshot.name} gives no drugs on cycle ${cycleNumber} day ${dayNumber}; treatment days are ${due.join(', ') || 'none'}`);
+  }
+  return buildDayItems(snapshot, cycle, dayNumber, measures, doseLevel);
+}
+
+/** Checks client-supplied adjustments: a known drug, 1–100 %, with a reason. Dose-level rows are derived, so dropped here. */
+export function parseDoseAdjustments(input: unknown, items: TreatmentItem[]): DoseAdjustment[] {
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) throw new OncologyRuleError('doseAdjustments must be a list');
+  const drugs = new Set(items.filter((i) => i.kind === 'chemo').map((i) => i.drug!.toLowerCase()));
+  const seen = new Set<string>();
+  return input
+    .filter((a) => a && a.source !== 'dose_level')
+    .map((a) => {
+      const drug = String(a.drug ?? '').trim();
+      const percent = Number(a.adjustmentPercent);
+      const reason = String(a.reason ?? '').trim();
+      if (!drugs.has(drug.toLowerCase())) throw new OncologyRuleError(`Dose adjustment: "${drug || 'blank'}" is not given on this day`);
+      if (seen.has(drug.toLowerCase())) throw new OncologyRuleError(`Dose adjustment: ${drug} is listed twice`);
+      if (!(percent >= 1 && percent <= 100)) throw new OncologyRuleError(`Dose adjustment for ${drug} must be from 1 to 100 %`);
+      if (!reason) throw new OncologyRuleError(`Dose adjustment for ${drug} needs a reason`);
+      seen.add(drug.toLowerCase());
+      return { drug, adjustmentPercent: percent, reason };
+    });
+}
+
+/** Applies manual adjustments to the calculated (already capped) dose. */
+export function applyDoseAdjustments(items: TreatmentItem[], adjustments: DoseAdjustment[]): TreatmentItem[] {
+  return items.map((item) => {
+    const adj = item.kind === 'chemo' && adjustments.find((a) => a.drug.toLowerCase() === item.drug!.toLowerCase());
+    if (!adj || item.calculatedDose == null || adj.adjustmentPercent === 100) return item;
+    const dose = roundDose((item.calculatedDose * adj.adjustmentPercent) / 100);
+    return {
+      ...item, calculatedDose: dose, ...dailyDoseOf(dose, item.dosesPerDay),
+      adjustmentPercent: adj.adjustmentPercent, adjustmentReason: adj.reason,
+      calculation: `${item.calculation ?? ''} × ${adj.adjustmentPercent}% = ${dose} ${item.calculatedUnit ?? ''}`.trim(),
+    };
+  });
+}
+
+/** Chemo items without a dose, with why. */
+export const undosedItems = (items: TreatmentItem[]): string[] =>
+  items.filter((i) => i.kind === 'chemo' && i.calculatedDose == null).map((i) => `${i.drug}: ${i.warning ?? 'no dose'}`);

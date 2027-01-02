@@ -3,7 +3,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
-  Calculator, CalendarDays, ClipboardList, FlaskConical, Plus, Save, Scale, ShieldCheck, SlidersHorizontal, Syringe, Trash2,
+  AlertTriangle, Calculator, CalendarDays, ClipboardList, FlaskConical, Plus, Save, Scale, ShieldCheck, SlidersHorizontal, Syringe, Trash2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,19 +24,16 @@ import {
   patientFromSearch,
 } from '@/plugins/oncology/components/FormContextCards';
 import {
-  PICKER_LIMIT, useCancerDiagnoses, useOncologyCarePlans, useProtocols, useCreateChemoOrder,
+  PICKER_LIMIT, useCancerDiagnoses, useChemoOrderPreview, useOncologyCarePlans, useProtocols, useCreateChemoOrder,
 } from '@/plugins/oncology/hooks/use-oncology';
 import type { CancerDiagnosis, ChemoProtocol, OncologyCarePlan, DoseAdjustment, PreChemoChecklist } from '@/plugins/oncology/types';
+import { FormError } from '@/plugins/oncology/components/shared';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { getProtocolPhases, resolveCycle } from '@/plugins/oncology/lib/protocol-phases';
+import { formatDose, formatProtocolDose } from '@/plugins/oncology/lib/treatment-day';
 
 function calcBSA(heightCm: number, weightKg: number): number {
   return Math.sqrt((heightCm * weightKg) / 3600);
-}
-
-function calcDose(protocolDose: number, formula: string, bsa: number, weight: number): number {
-  if (formula === 'bsa') return protocolDose * bsa;
-  if (formula === 'weight') return protocolDose * weight;
-  return protocolDose;
 }
 
 /** A patient as `PatientSearchSelect` returns it; only the id is read here. */
@@ -135,24 +132,34 @@ export default function NewChemoOrderPage() {
     return resolveCycle(getProtocolPhases(selectedProtocol), parseInt(cycleNumber, 10) || 1) ?? null;
   }, [selectedProtocol, cycleNumber]);
 
-  const calculatedDoses = useMemo(() => {
-    if (!selectedProtocol || !bsa || !cycleRegimen) return [];
-    const w = parseFloat(weight) || 0;
-    return cycleRegimen.drugs.filter((d) => !d.omitted).map((drug) => {
-      const raw = calcDose(drug.dose, drug.doseFormula, bsa, w);
-      const capped = drug.maxDose && raw > drug.maxDose ? drug.maxDose : raw;
-      return {
-        drug: drug.drug,
-        protocolDose: drug.dose,
-        unit: drug.unit,
-        formula: drug.doseFormula,
-        calculatedDose: parseFloat(capped.toFixed(2)),
-        route: drug.route,
-        day: drug.days.length === 1 ? drug.days[0] : drug.days,
-        infusionDurationMin: drug.infusionDurationMin,
-      };
-    });
-  }, [selectedProtocol, cycleRegimen, bsa, weight]);
+  const cycle = parseInt(cycleNumber, 10);
+  const day = parseInt(dayNumber, 10);
+  /** Days of the chosen cycle on which this protocol gives a drug. */
+  const treatmentDays = useMemo(
+    () => [...new Set((cycleRegimen?.drugs ?? []).filter((d) => !d.omitted).flatMap((d) => d.days))].sort((a, b) => a - b),
+    [cycleRegimen],
+  );
+
+  // Doses come from the server, so the order shows exactly what will be saved
+  const measures = {
+    bsa: bsa || undefined,
+    weight: parseFloat(weight) || undefined,
+    height: parseFloat(height) || undefined,
+    creatinineClearance: parseFloat(creatinineClearance) || undefined,
+  };
+  const completeAdjustments = doseAdjustments.filter(
+    (a) => a.drug && a.reason.trim() && a.adjustmentPercent >= 1 && a.adjustmentPercent <= 100,
+  );
+  const adjustmentsComplete = completeAdjustments.length === doseAdjustments.length;
+  const previewBody = useDebouncedValue(
+    protocolId && cycle >= 1 && day >= 1
+      ? JSON.stringify({ protocolId, cycleNumber: cycle, dayNumber: day, ...measures, doseAdjustments: completeAdjustments })
+      : '',
+    400,
+  );
+  const preview = useChemoOrderPreview(useMemo(() => (previewBody ? JSON.parse(previewBody) : null), [previewBody]));
+  const chemoItems = (preview.data?.items ?? []).filter((i) => i.kind === 'chemo');
+  const dayDrugs = [...new Set(chemoItems.map((i) => i.drug ?? i.label))];
 
   const handleSelectPatient = (p: SearchPatient) => {
     setSelectedPatient(p);
@@ -174,28 +181,25 @@ export default function NewChemoOrderPage() {
     setOncologyCarePlanId('');
   };
 
-  const isValid = cancerDiagnosisId && protocolId && cycleNumber && dayNumber && scheduledDate;
+  const isValid = cancerDiagnosisId && protocolId && cycle >= 1 && day >= 1 && scheduledDate && adjustmentsComplete
+    && !preview.isError && !preview.data?.problems.length;
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await createOrder.mutateAsync({
+    createOrder.mutate({
       cancerDiagnosisId,
       oncologyCarePlanId: oncologyCarePlanId || undefined,
       protocolId,
-      cycleNumber: parseInt(cycleNumber, 10),
-      dayNumber: parseInt(dayNumber, 10),
+      cycleNumber: cycle,
+      dayNumber: day,
       scheduledDate,
-      bsa: bsa || undefined,
-      weight: parseFloat(weight) || undefined,
-      height: parseFloat(height) || undefined,
-      creatinineClearance: parseFloat(creatinineClearance) || undefined,
+      ...measures,
       hepaticAdjustmentGrade: hepaticGrade || undefined,
       renalAdjustmentGrade: renalGrade || undefined,
-      doseAdjustments: doseAdjustments.filter((a) => a.drug),
+      doseAdjustments,
       preChemoChecklist: checklist,
       notes: notes || undefined,
-    } as Parameters<typeof createOrder.mutateAsync>[0]);
-    back();
+    } as Parameters<typeof createOrder.mutate>[0], { onSuccess: back });
   };
 
   return (
@@ -354,44 +358,15 @@ export default function NewChemoOrderPage() {
               </div>
             </FormSection>
 
-            {calculatedDoses.length > 0 && (
-              <FormSection icon={Calculator} title="Calculated Doses" description={`Based on BSA ${bsa} m² · Weight ${weight || '—'} kg`}>
-                <div className="border rounded-md overflow-hidden">
-                  <table className="w-full text-sm">
-                    <thead className="bg-muted/50">
-                      <tr>
-                        <th className="text-left p-2 font-medium text-xs">Drug</th>
-                        <th className="text-left p-2 font-medium text-xs">Protocol Dose</th>
-                        <th className="text-left p-2 font-medium text-xs">Calculated Dose</th>
-                        <th className="text-left p-2 font-medium text-xs">Route</th>
-                        <th className="text-left p-2 font-medium text-xs">Day</th>
-                        <th className="text-left p-2 font-medium text-xs">Infusion</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {calculatedDoses.map((d, i) => (
-                        <tr key={i}>
-                          <td className="p-2 font-medium">{d.drug}</td>
-                          <td className="p-2 text-xs text-muted-foreground">{d.protocolDose} {d.unit} ({d.formula})</td>
-                          <td className="p-2 font-semibold text-foreground">{d.calculatedDose} mg</td>
-                          <td className="p-2 text-xs">{d.route}</td>
-                          <td className="p-2 text-xs">Day {Array.isArray(d.day) ? d.day.join(', ') : d.day}</td>
-                          <td className="p-2 text-xs text-muted-foreground">{d.infusionDurationMin ? `${d.infusionDurationMin} min` : '—'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">Verify calculated doses before submission. Apply dose adjustments below if required by organ function or toxicity.</p>
-              </FormSection>
-            )}
-
             <FormSection icon={CalendarDays} title="Cycle Details" description="Which cycle and day this order is for, and when it is given">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <FormField id="cycleNumber" label="Cycle Number" required>
                   <Input id="cycleNumber" type="number" min={1} value={cycleNumber} onChange={(e) => setCycleNumber(e.target.value)} />
                 </FormField>
-                <FormField id="dayNumber" label="Day Number" required>
+                <FormField
+                  id="dayNumber" label="Day Number" required
+                  hint={treatmentDays.length ? `Drugs are given on day ${treatmentDays.join(', ')}` : undefined}
+                >
                   <Input id="dayNumber" type="number" min={1} value={dayNumber} onChange={(e) => setDayNumber(e.target.value)} />
                 </FormField>
                 <FormField id="scheduledDate" label="Scheduled Date" required>
@@ -400,13 +375,65 @@ export default function NewChemoOrderPage() {
               </div>
             </FormSection>
 
+            {previewBody && (
+              <FormSection
+                icon={Calculator} title="Calculated Doses"
+                description={`Cycle ${cycle} day ${day}${preview.data?.bsa ? ` · BSA ${preview.data.bsa} m²` : ''}${weight ? ` · ${weight} kg` : ''}`}
+              >
+                {preview.isLoading && <p className="text-sm text-muted-foreground">Calculating...</p>}
+                <FormError error={preview.error} fallback="The doses could not be calculated. Try again." />
+                {chemoItems.length > 0 && (
+                  <div className="border rounded-md overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-muted/50">
+                        <tr>
+                          <th className="text-left p-2 font-medium text-xs">Drug</th>
+                          <th className="text-left p-2 font-medium text-xs">Protocol Dose</th>
+                          <th className="text-left p-2 font-medium text-xs">Dose to Give</th>
+                          <th className="text-left p-2 font-medium text-xs">Route</th>
+                          <th className="text-left p-2 font-medium text-xs">Infusion</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y">
+                        {chemoItems.map((d) => (
+                          <tr key={d.sequence}>
+                            <td className="p-2 font-medium">{d.drug}</td>
+                            <td className="p-2 text-xs text-muted-foreground">{formatProtocolDose(d)}</td>
+                            <td className="p-2">
+                              <div className="font-semibold text-foreground">{formatDose(d)}</div>
+                              {d.calculation && <div className="text-xs text-muted-foreground">{d.calculation}</div>}
+                              {d.warning && <div className="text-xs text-warning">{d.warning}</div>}
+                            </td>
+                            <td className="p-2 text-xs">{d.route}</td>
+                            <td className="p-2 text-xs text-muted-foreground">{d.infusionDurationMin ? `${d.infusionDurationMin} min` : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {!!preview.data?.problems.length && (
+                  <p role="alert" className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>The order cannot be submitted until every dose is calculated: {preview.data.problems.join('; ')}.</span>
+                  </p>
+                )}
+                {chemoItems.length > 0 && !preview.data?.problems.length && (
+                  <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">Verify the doses before submitting. Reduce them below if organ function or toxicity requires it.</p>
+                )}
+              </FormSection>
+            )}
+
             <FormSection
               icon={SlidersHorizontal}
               title="Dose Adjustments"
-              description="Document any dose reductions (organ function, toxicity, etc.)"
+              description="Reduce a drug for organ function or toxicity; the doses above are recalculated"
               contentClassName="space-y-3"
               actions={
-                <Button type="button" variant="ghost" size="sm" onClick={() => setDoseAdjustments((p) => [...p, { drug: '', adjustmentPercent: 100, reason: '' }])}>
+                <Button
+                  type="button" variant="ghost" size="sm" disabled={doseAdjustments.length >= dayDrugs.length}
+                  onClick={() => setDoseAdjustments((p) => [...p, { drug: '', adjustmentPercent: 80, reason: '' }])}
+                >
                   <Plus className="h-4 w-4 mr-1" />Add
                 </Button>
               }
@@ -414,9 +441,16 @@ export default function NewChemoOrderPage() {
               {doseAdjustments.length === 0 && <p className="text-xs text-muted-foreground">No dose adjustments — add if reducing doses from protocol</p>}
               {doseAdjustments.map((adj, i) => (
                 <div key={i} className="grid grid-cols-3 gap-2 items-center">
-                  <Input className="h-8" placeholder="Drug name" aria-label={`Adjustment ${i + 1} drug`} value={adj.drug} onChange={(e) => setDoseAdjustments((p) => p.map((a, idx) => idx === i ? { ...a, drug: e.target.value } : a))} />
+                  <Select value={adj.drug} onValueChange={(v) => setDoseAdjustments((p) => p.map((a, idx) => idx === i ? { ...a, drug: v } : a))}>
+                    <SelectTrigger className="h-8" aria-label={`Adjustment ${i + 1} drug`}><SelectValue placeholder="Drug" /></SelectTrigger>
+                    <SelectContent>
+                      {[...new Set([...dayDrugs, adj.drug])]
+                        .filter((d) => d && !doseAdjustments.some((a, idx) => idx !== i && a.drug === d))
+                        .map((d) => <SelectItem key={d} value={d}>{d}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
                   <div className="flex items-center gap-1">
-                    <Input className="h-8" type="number" min={0} max={100} aria-label={`Adjustment ${i + 1} percent of dose`} value={adj.adjustmentPercent} onChange={(e) => setDoseAdjustments((p) => p.map((a, idx) => idx === i ? { ...a, adjustmentPercent: parseInt(e.target.value, 10) || 100 } : a))} />
+                    <Input className="h-8" type="number" min={1} max={100} aria-label={`Adjustment ${i + 1} percent of dose`} value={adj.adjustmentPercent || ''} onChange={(e) => setDoseAdjustments((p) => p.map((a, idx) => idx === i ? { ...a, adjustmentPercent: parseInt(e.target.value, 10) || 0 } : a))} />
                     <span className="text-xs text-muted-foreground flex-shrink-0">% of dose</span>
                   </div>
                   <div className="flex gap-1 items-center">
@@ -427,6 +461,7 @@ export default function NewChemoOrderPage() {
                   </div>
                 </div>
               ))}
+              {!adjustmentsComplete && <p className="text-xs text-destructive">Each adjustment needs a drug, 1–100 % and a reason.</p>}
             </FormSection>
 
             <FormSection icon={ShieldCheck} title="Pre-Chemo Safety Checklist" description="ASCO/ONS pre-treatment verification" contentClassName="space-y-3">
@@ -472,6 +507,7 @@ export default function NewChemoOrderPage() {
               </FormField>
             </FormSection>
 
+            <FormError error={createOrder.error} fallback="The order could not be saved. Try again." />
             <FormActions onCancel={back} busy={createOrder.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createOrder.isPending} className="gap-2">
                 <Save className="h-4 w-4" />

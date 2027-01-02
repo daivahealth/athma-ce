@@ -318,14 +318,21 @@ Search by patient, MRN, cancer type, site, stage or system, and filter by stagin
 **Go to:** **Add Staging** (`/oncology/staging/new`).
 
 1. Pick the patient and the diagnosis.
-2. Under **Staging**, choose the **System** (AJCC TNM, UICC TNM, FIGO, Ann Arbor, Dukes, Gleason or
-   Other), and optionally the **Edition**, **Staging Type** (default Clinical), **Stage Group** and the
-   **T Category**, **N Category** and **M Category**.
+2. Under **Staging**, choose the **System**. Only systems used for the patient's cancer are offered: AJCC or
+   UICC TNM for most solid tumours, FIGO for gynaecological cancers, Lugano or Ann Arbor for lymphoma, Rai
+   or Binet for CLL, R-ISS for myeloma, and so on. Then choose the **Edition** (required for TNM and FIGO),
+   the **Staging Type** (default Clinical), the **T**, **N** and **M Category** (required for TNM; choose
+   TX, NX or MX when one cannot be assessed) and the **Stage**.
 3. Under **Date & Status**, enter the **Staging Date**. **Status** defaults to Active. Add **Notes** if
    needed.
 4. Press **Add Staging**.
 
-**System** and **Staging Date** are required.
+**System** and **Staging Date** are always required. The stage is not worked out for you: choose it from your
+staging manual.
+
+**If instead:** an amber box says the stage does not fit, for example "T2 N1 M1 has distant metastasis, which
+is stage IV, not II". Correct the category or the stage. If the record really must say this, such as a stage
+copied from another hospital's report, fill in **Reason for recording this stage**.
 
 When a patient is restaged, add a new record with type **Restaging** and set the old one to
 **Superseded** ([Edit a staging](#edit-a-staging)).
@@ -338,8 +345,8 @@ the cancer type and site.
 1. Check the two banners: the patient (blue: name, MRN, age, gender, phone) and the cancer diagnosis
    (rose: cancer type, site and code, laterality and the rest). Neither can be changed here; a staging
    made against the wrong patient or diagnosis is marked **Entered in Error** and added again.
-2. Change the **System**, **Edition**, **Staging Type**, **Stage Group**, **T**, **N** or **M** as
-   needed. The examples in the boxes (`e.g. IIA`, `e.g. T2`) show the expected form.
+2. Change the **System**, **Edition**, **Staging Type**, **T**, **N**, **M** or **Stage** as needed. The
+   same checks apply as when adding one.
 3. Under **Date & Status**, correct the **Staging Date** or change the **Status**:
    - **Active**: the staging in use.
    - **Superseded**: replaced by a later staging, usually a **Restaging**. It stays in the history.
@@ -368,8 +375,8 @@ patient, cancer type, recommendation or intent.
 
 1. Pick the patient and the diagnosis.
 2. Under **Meeting Details**, enter the **Meeting Date**. **Status** starts as Scheduled.
-3. Under **Attendees**, choose a role and specialty for each person; **Add** gives another row. Rows with
-   neither filled are dropped.
+3. Under **Attendees**, choose the person, role and specialty for each row; **Add** gives another row. Empty
+   rows are dropped.
 4. Under **Clinical Information**, fill in what will be presented: **Clinical Summary**, **Imaging
    Findings**, **Pathology Report** and **Molecular / Genomic Profile**.
 5. Leave **MDT Decision** empty for now, or fill it in if the board has already met.
@@ -385,6 +392,10 @@ After the meeting, open the case with its pencil (**Edit Tumor Board Case**,
    Needs more info, Second opinion required, Clinical trial referral) and write the **MDT
    Recommendation**.
 3. Press **Save Changes**.
+
+A case can be completed only with the intent, outcome and recommendation filled: "Record the outcome,
+recommendation to complete the case." A completed case is locked. To change it, press **Reopen Case** and
+give a reason; it returns to **In Review**, and the change is listed in the case's history.
 
 The decision does not create a care plan by itself. Write the care plan next.
 
@@ -417,19 +428,30 @@ plan's running schedule or starts one (see [Treatment Schedules](#treatment-sche
      **Cycle Duration (days)**;
    - for **Radiation**, enter **Planned Fractions**;
    - for any modality, a **Start Date**, **End Date** and **Details (optional)**.
-4. Optionally set the plan's overall **Start Date** and **End Date** under **Overall Schedule**.
-5. Under **Status & Notes**, set the **Plan Status** (default **Draft**) and any notes.
-6. Press **Create Care Plan**.
+4. Check the **End Date** of each modality: it is estimated from the start date and the cycles or fractions
+   until you set it yourself. **Overall Schedule** follows the modality dates.
+5. Add any **Notes**.
+6. Press **Create Care Plan**. The plan is saved as a **Draft**.
 
 **Check:** the plan is listed with its modalities and, for chemotherapy, the protocol code.
 
-Set the plan to **Active** when treatment is agreed. Only active care plans can start a treatment
-schedule, and new chemo orders link to an active plan with a chemo protocol first.
+### Approve, hold, complete or cancel a care plan
+
+Open the plan with its pencil. The bar at the top has the buttons its status allows:
+
+- **Approve Saved Plan** on a draft makes it **Active**. This is the only way a plan becomes active. It needs
+  at least one modality and the care plan approval permission. Save your changes first.
+- **Hold**, **Resume**, **Complete** and **Cancel Plan** on an active or held plan. **Hold** and **Cancel
+  Plan** ask for a reason.
+
+Each change is listed with who made it, when and why. Only active care plans can start a treatment schedule,
+and new chemo orders link to an active plan with a chemo protocol first.
 
 ### Edit a care plan
 
 The pencil opens **Edit Care Plan** (`/oncology/care-plans/{id}/edit`), headed with the plan number and
-patient. Change the intent, subspecialty, modalities, dates, status or notes, then **Save Changes**.
+patient. Change the intent, subspecialty, modalities, dates or notes, then **Save Changes**. A completed,
+cancelled or revised plan can no longer be changed, except for its notes.
 Changing the protocol here does not change a treatment schedule already started from the plan.
 
 ## Chemo Protocols
@@ -477,12 +499,15 @@ through all the phases. The heading totals the cycles and days.
   it.
 
 Each phase has one line per drug: **Drug**, **Dose**, **Unit** (mg/m², mg/kg, mg, units/m², AUC),
-**Route** (IV, PO, SC, IM, IT), **Days** in the cycle (such as `1, 8`), **Formula** (**BSA**,
-**Weight**, **Fixed** or **AUC**) and **Infusion (min)**. **Add drug to …** adds a line.
+**Route** (IV, PO, SC, IM, IT), **Days** in the cycle (such as `1, 8` or `1-14`), **Calculated** and
+**Infusion (min)**. **Calculated** is not a choice: the unit decides whether the dose goes by BSA, weight, AUC
+or is fixed. **Add drug to …** adds a line.
 
 The arrow at the end of a drug line opens its extras, with a count when any are set:
 
-- **Diluent** and **Max dose (mg)**, which caps the calculated dose.
+- **Doses per day**, for a drug taken more than once a day. **Dose** is then the amount each time:
+  capecitabine 1250 mg/m² twice a day is dose 1250 with two doses per day.
+- **Diluent** and **Max per dose**, which caps each calculated dose.
 - **Dose level −1** and **Dose level −2**, the reduced doses used when a cycle is dose-reduced. The boxes
   suggest 80% and 60% of the dose.
 - **Cycle-specific changes**: press **Add change**, then give the **Phase cycles** it applies to
@@ -549,7 +574,8 @@ one is active or on hold, and otherwise opens this form with the care plan fille
    if that is later), **Height (cm)** and **Weight (kg)**. **BSA (Mosteller)** is worked out as you type.
    **CrCl (mL/min)** is required, and marked "Needed for AUC dosing", when any drug is dosed by AUC
    (carboplatin, for example); otherwise it is optional.
-4. Check the **Schedule Preview**, which now shows the patient's real dates, with weekends in amber.
+4. Check the **Schedule Preview**, which now shows the patient's real dates, with weekends in amber. When the
+   care plan asks for fewer cycles than the protocol has, only those cycles are scheduled.
 5. Press **Generate schedule**.
 
 **Check:** the schedule opens, with one card per cycle.
@@ -614,7 +640,8 @@ Pre-medications and supportive care are free text on the protocol, so they appea
 ### Delay a cycle
 
 1. On the cycle card, press **Delay**.
-2. Enter **Delay by (days)** (1 to 90; default 7) and a **Reason**, such as "ANC 900 — count recovery".
+2. Enter **Delay by (days)** (1 to 90; default 7) and a **Reason** (required), such as "ANC 900 — count
+   recovery".
 3. Press **Delay cycle 3 and later**.
 
 That cycle and every later cycle move back by that many days. The card shows the amber "delayed" tag.
@@ -627,13 +654,14 @@ the cycle is ordered or given. The server also refuses when a later day is alrea
 
 Choose **DL 0**, **DL −1** or **DL −2** under **Dose level** on the cycle card. With **and later
 cycles** ticked (the default), every later cycle takes the same level. Doses are recalculated from the
-protocol's dose levels, but only for days still **planned** or **held**; ordered and given days keep the
-dose they were ordered with. The control is greyed out on a finished cycle.
+protocol's dose levels for days not yet given and orders not yet approved; approved orders and given days
+keep their dose. An order that is re-dosed must have its BSA and dose checks ticked again. The control is greyed out on a finished cycle.
 
 ### Hold, skip or restore a day
 
 The **⋯** menu on a day without an order offers **Hold this day**, **Skip (omit) this day** and
-**Restore to planned**, depending on its current status. A held day can still be ordered later; a
+**Restore to planned**, depending on its current status. Holding and skipping ask for a reason, which then
+shows on the day. A held day can still be ordered later; a
 skipped day drops out of the progress count.
 
 **If instead:** "This day is ordered; change it through its chemo order". Once an order exists the day
@@ -656,10 +684,11 @@ is on_hold". Errors on this screen show in red at the top.
 On an active schedule the summary card has:
 
 - **Update measurements**: change **Height (cm)**, **Weight (kg)** or **CrCl (mL/min)** and press
-  **Recalculate doses**. "Only days that are not yet ordered or given are re-dosed."
-- **Put on hold** and, on a held schedule, **Resume plan**.
-- **Mark completed**.
-- **Cancel plan**, after confirming "Cancel this treatment plan?".
+  **Recalculate doses**. Doses change for days not yet given and for orders not yet approved.
+- **Put on hold**, with a reason: its open orders are held too. **Resume plan** reopens the schedule; resume
+  each held order as well, and have it approved again.
+- **Mark completed**, once every day has been given, skipped or cancelled.
+- **Cancel plan**, with a reason: its remaining days and open orders are cancelled too. This cannot be undone.
 
 ## Chemo Orders
 
@@ -682,11 +711,11 @@ Most orders are made from a treatment schedule with **Create order**. **New Orde
 4. **Patient Biometrics**: enter **Weight (kg)** and **Height (cm)**; **BSA (m²)** is worked out for you,
    and you can overwrite it. Add **Creatinine Clearance**, **Hepatic Function** (Child-Pugh A to C) and
    **Renal Function** if relevant.
-5. **Calculated Doses** appears once there is a BSA: each drug of that cycle with its protocol dose,
-   formula, calculated dose in mg (capped at the max dose), route, day and infusion time. "Verify
-   calculated doses before submission."
-6. **Cycle Details**: **Cycle Number**, **Day Number** and **Scheduled Date** (all required).
-7. **Dose Adjustments**: **Add** a drug, the percentage of dose and the reason for any reduction.
+5. **Cycle Details**: **Cycle Number**, **Day Number** and **Scheduled Date** (all required).
+6. **Calculated Doses** lists each drug given on that cycle and day: its **Protocol Dose**, the **Dose to
+   Give** and how it was worked out, route and infusion time.
+7. **Dose Adjustments**: **Add** a drug, the percentage of the dose to give (1 to 100) and the reason. The
+   doses above are recalculated.
 8. **Pre-Chemo Safety Checklist**: tick what has been done (consent, allergies, labs reviewed and in
    range, weight/BSA verified today, doses verified, pre-meds ordered) and fill in **Consent Date**,
    **Allergies Summary** and **Labs Date**. Add notes.
@@ -694,8 +723,9 @@ Most orders are made from a treatment schedule with **Create order**. **New Orde
 
 **Check:** the order is listed as **pending**.
 
-**If instead:** "Cycle 9 is beyond this protocol's 8 cycles." The cycle number is past the end of the
-protocol, so no doses are calculated.
+**If instead:** the screen says why no dose can be given, for example that the cycle is past the end of the
+protocol, that the protocol does not treat on that day, or that creatinine clearance is needed for
+carboplatin. The order cannot be submitted until every dose is calculated.
 
 ### Work an order
 
@@ -719,7 +749,8 @@ The action card changes with the status:
 3. **Approved**: the person who approved the order cannot verify it ("You approved this order. Bedside
    verification must be done by someone else."). Press **Start Drug Prep & Verification**, then:
    - **Step 1 — Pharmacist Drug Preparation**: for each drug, **Prepared by**, **Prepared at**, **Lot
-     number**, **Expiry date**, **Diluent** and **Final volume (mL)**;
+     number** and **Expiry date** (all required; an expired drug is refused), **Diluent** and **Final
+     volume (mL)**;
    - **Step 2 — Nurse Bedside Verification (5 Rights)**: tick all nine checks (identity, drug, dose,
      route, time, expiry, allergy, IV line, patient educated). Until then the screen says "All checklist
      items must be confirmed before verifying.";
@@ -732,26 +763,28 @@ The action card changes with the status:
 4. **Verified**: **Ready for Administration**. Press **Start Administration**. With dual sign-off on, an
    order can only be started once it is verified by two people. With it off, an approved order can be
    started without verification.
-5. **In progress**: **Administration In Progress**, with the start time. For each drug, **Mark Started
-   Now** and **Mark Completed Now** stamp the time (or type it), with **Rate (mL/hr)** and **IV Access
-   Site**. Each drug is tagged **Pending**, **Infusing** (blue) or **Completed** (green). Under **Adverse
+5. **In progress**: **Administration In Progress**, with the start time. For each drug, start it, pause and
+   resume it with a reason, and complete it; each press stamps the time, which you can correct. **Stop** ends
+   a drug early and **Not given** records one that was never started; both ask for a reason. Enter the **Dose
+   given**, **Rate (mL/hr)** and **IV access site**. Under **Adverse
    Reactions**, **Report Reaction** adds the drug, CTCAE grade (1 Mild to 5 Fatal), type and
    description; the worst grade shows as a tag (yellow for 1–2, orange for 3, red for 4–5). Press **Save
    Progress** (or **Save Reactions**) as you go.
-6. When the infusion is finished, press **Complete Cycle**, check the times and reactions in **Complete
-   Cycle — Final Record**, add **Completion Notes** and press **Mark Cycle Complete**.
+6. When every drug has been given or stopped, press **Complete Day 1** (the button names the day), check
+   what was given, add **Completion Notes** and press it again. The screen lists anything still missing, such as "Cisplatin: dose
+   actually given".
 
-**Check:** the card reads **Cycle 2 Completed**, with the administration time and a reactions summary.
+**Check:** the card reads **Cycle 2 Day 1 Completed**, with the administration time and a reactions summary. This closes that
+day only; a cycle is complete when all its days are.
 The treatment day on the schedule is now **given**. The read-only **Nurse Verification Record**, **Drug
 Preparation Record**, **Administration Timeline** and **Adverse Reactions (CTCAE)** appear below.
 
 ### Hold or cancel an order
 
 While an order is pending, approved or verified, the action card has **Hold** and **Cancel**. Each asks
-for a reason ("Reason for hold", "Reason for cancellation"); confirm with **Confirm Hold** or **Confirm
-Cancel**. The reason is added to the order's notes. Holding marks the treatment day **held**; cancelling
+for a reason; confirm with **Hold Order** or **Cancel Order**. The reason is added to the order's notes. Holding marks the treatment day **held**; cancelling
 frees the day so a new order can be made. A held order shows "Order is on hold." with **Resume** and
-**Cancel Order**. **Resume** sends the order back to **pending** and clears its approval and
+**Cancel Order**. **Resume** also asks for a reason, and sends the order back to **pending** and clears its approval and
 verification, so it has to be approved and verified again; the treatment day goes back to **ordered**.
 An order that is being given cannot be cancelled: hold it first. Completed and cancelled orders cannot be
 held or cancelled.
@@ -772,7 +805,8 @@ the chair start time.
 The **Pharmacy prep** tab is a table of every chemo drug to prepare: **Patient**, **Protocol** (with
 cycle and day), **Drug**, **Dose** (with any warning in amber), **Basis** (protocol dose, dose level,
 "capped"), **Diluent**, **Route / infusion** and **Order** status. **Totals by drug** underneath adds up
-how many of each drug and the total dose.
+how many of each drug and the total dose for the day, counting every dose of a drug taken more than once.
+Held days are left out.
 
 "No chemotherapy scheduled on this date." means no treatment day falls on it.
 
@@ -787,40 +821,49 @@ the primary colour, **CANCELLED** red. Search by patient, MRN or Rx number and f
 
 **Go to:** **New Prescription** (`/oncology/radiation/new`).
 
-1. Pick the patient (and, if offered, the diagnosis).
-2. **Treatment Intent**: **Intent** (Curative, Adjuvant, Neoadjuvant, Palliative), **Laterality** and an
-   optional **Prescription #**.
+1. Pick the patient and the diagnosis.
+2. **Intent & Site**: the intent, the **Treatment Site** and, for a paired site such as breast or lung, the
+   **Laterality**.
 3. **Modality & Technique**: **Modality** (PHOTON, ELECTRON, PROTON, BRACHY) and **Technique** (3DCRT,
    IMRT, VMAT, SBRT, SRS, ELECTRON, HDR, LDR).
 4. **Dose Prescription**: **Total Dose (Gy)** and **Dose / Fraction (Gy)**. **Planned Fractions** is
-   worked out from them; you can change it. Tick **Concurrent chemotherapy** if it applies.
-5. **Schedule**: **Planned Start Date**, **Planned End Date** and **Prescription Notes**.
-6. Press **Create Prescription**.
+   worked out from them. The three must agree. Tick **Concurrent chemotherapy** if it applies.
+5. **Schedule**: the **Planned Start Date** and the **Treatment Days**: Monday to Friday, twice daily (with
+   the least hours between the two fractions), alternate days, every N days or selected weekdays. Under
+   **Holidays and machine downtime**, add each date to skip. The preview lists every date and the end date.
+6. Press **Create Prescription**. It is saved as a **draft** and numbered for you.
 
-Patient, intent, modality, both doses and the start date are required.
+A line above the button lists anything still needed.
 
 ### Work a prescription
 
 **Radiation Prescription** (`/oncology/radiation/{id}`) shows the **Prescription Details** and a
 collapsible section for each stage:
 
-1. **Approve Prescription** (on a draft), then **Activate (Start Treatment)** (on an approved one).
+1. **Approve Prescription** (on a draft), by someone other than the prescriber. **Activate (Start
+   Treatment)** comes later: it needs a completed simulation, an approved plan and every fraction scheduled.
+   "Before treatment can start" lists what is missing. **Cancel Prescription** asks for a reason.
 2. **CT Simulation**: **Add Simulation** records the date, **Patient Position**, **Immobilization
    Device**, **Scan Region**, **Setup Reference / Isocentre**, **Contrast used**, **Tattoo marking done**
    and notes. Press **Save Simulation**.
 3. **Treatment Plan**: **Add Plan** records the planning system, **Treatment Machine**, the simulation it
-   uses and notes (**Save Plan**). Each plan shows its machine, contouring and physics QA, and **Approve
-   Plan** until it is approved, then a green tick.
-4. **Fractions** (once there is a plan): **Generate Fractions** with the plan, **Number of Fractions**,
-   **Dose / Fraction (Gy)**, **Start Date** and **Treatment Machine**, then **Generate**. The heading
-   counts fractions delivered. On a scheduled fraction, **Deliver** asks for the delivered dose and
-   **Miss** asks for a reason.
+   uses and notes (**Save Plan**). Tick **Contouring** and **Physics QA** when they are done, then **Approve
+   Plan**.
+4. **Fractions** (once there is a plan): **Generate Fractions** schedules every fraction the prescription
+   asks for, from the start date and on the treatment days you choose. The number and dose come from the
+   prescription. The heading counts fractions delivered. On a scheduled fraction:
+   - **Deliver** (while the prescription is active) records the time, dose and machine. A dose other than
+     planned needs a reason, and the course cannot go above the prescribed total;
+   - **Move** gives that one fraction a new date;
+   - **Missed** asks for a reason and adds a make-up fraction after the last one, on a date you choose, or
+     not at all.
 5. **On-Treatment Reviews**: **Add Review** with **Review Date** (required), **Week Number**, **Toxicity
    Grade (CTCAE)**, **Pain Score (0–10)**, **Weight (kg)**, **Treatment break required** and notes (**Save
    Review**).
 6. **Completion Summary**: on an active prescription, **Record Completion** with the completion date,
-   delivered dose and fractions, interruptions, acute toxicity, response assessment plan and follow-up
-   plan. **Save Completion Summary** completes the prescription.
+   interruptions, acute toxicity, response assessment plan and follow-up plan. The delivered dose and
+   fractions are added up for you; ending short of the prescription needs a reason. **Save Completion
+   Summary** completes the prescription.
 
 ## Catalogs
 
@@ -884,8 +927,6 @@ The back arrow goes to the [Patient Cancer Profile](#patient-cancer-profile).
 
 ## Not live yet
 
-- Care plans cannot be approved or revised from the screens. The **Revised** status can be filtered but
-  not set, and the profile's "Approved" date only appears for plans approved some other way.
+- Care plans cannot be revised from the screens. The **Revised** status can be filtered but not set.
 - A deactivated chemo protocol cannot be reactivated from the screens.
-- Most of these screens give no message when a save fails; only the treatment schedule screens show the
-  server's reason.
+- The stage is not worked out from T, N and M; the screen only stops combinations that cannot be right.

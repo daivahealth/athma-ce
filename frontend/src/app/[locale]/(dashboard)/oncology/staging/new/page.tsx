@@ -20,6 +20,10 @@ import {
   diagnosisFromCancerDiagnosis,
   patientFromSearch,
 } from '@/plugins/oncology/components/FormContextCards';
+import {
+  StagingFields, emptyStaging, stagingPayload, stagingReady,
+} from '@/plugins/oncology/components/StagingFields';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { useCancerDiagnoses, useCreateStaging } from '@/plugins/oncology/hooks/use-oncology';
 import type { CancerDiagnosis } from '@/plugins/oncology/types';
 
@@ -33,13 +37,7 @@ export default function NewStagingPage() {
   const [selectedPatient, setSelectedPatient] = useState<SelectedPatient | null>(null);
   const [cancerDiagnosisId, setCancerDiagnosisId] = useState('');
 
-  const [stagingSystem, setStagingSystem] = useState('');
-  const [stagingEdition, setStagingEdition] = useState('');
-  const [stagingType, setStagingType] = useState('clinical');
-  const [stageGroup, setStageGroup] = useState('');
-  const [tCategory, setTCategory] = useState('');
-  const [nCategory, setNCategory] = useState('');
-  const [mCategory, setMCategory] = useState('');
+  const [staging, setStaging] = useState(emptyStaging);
   const [stagingDate, setStagingDate] = useState('');
   const [status, setStatus] = useState('active');
   const [notes, setNotes] = useState('');
@@ -58,27 +56,17 @@ export default function NewStagingPage() {
   }, [diagnosesLoading, diagnoses.length, cancerDiagnosisId]);
 
   const createStaging = useCreateStaging();
-  const isValid = cancerDiagnosisId && stagingSystem && stagingDate;
+  const isValid = cancerDiagnosisId && stagingDate && stagingReady(staging, selectedDiagnosis?.cancer_type);
 
   const handleSelectPatient = (p: SelectedPatient) => { setSelectedPatient(p); setCancerDiagnosisId(''); };
   const handleClearPatient = () => { setSelectedPatient(null); setCancerDiagnosisId(''); };
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await createStaging.mutateAsync({
-      cancerDiagnosisId,
-      stagingSystem,
-      stagingEdition: stagingEdition || undefined,
-      stagingType,
-      stageGroup: stageGroup || undefined,
-      tCategory: tCategory || undefined,
-      nCategory: nCategory || undefined,
-      mCategory: mCategory || undefined,
-      stagingDate,
-      status,
-      notes: notes || undefined,
-    } as Record<string, unknown>);
-    back();
+    createStaging.mutate(
+      { cancerDiagnosisId, ...stagingPayload(staging), stagingDate, status, notes: notes || undefined },
+      { onSuccess: back },
+    );
   };
 
   return (
@@ -118,51 +106,7 @@ export default function NewStagingPage() {
         {cancerDiagnosisId && (
           <>
             <FormSection icon={Target} title="Staging" description="Staging system, type and TNM categories">
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                <FormField id="stagingSystem" label="System" required>
-                  <Select value={stagingSystem || '__none'} onValueChange={(v) => setStagingSystem(v === '__none' ? '' : v)}>
-                    <SelectTrigger id="stagingSystem"><SelectValue placeholder="Select..." /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__none">— Select —</SelectItem>
-                      <SelectItem value="AJCC TNM">AJCC TNM</SelectItem>
-                      <SelectItem value="UICC TNM">UICC TNM</SelectItem>
-                      <SelectItem value="FIGO">FIGO</SelectItem>
-                      <SelectItem value="Ann Arbor">Ann Arbor</SelectItem>
-                      <SelectItem value="Dukes">Dukes</SelectItem>
-                      <SelectItem value="Gleason">Gleason</SelectItem>
-                      <SelectItem value="Other">Other</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </FormField>
-                <FormField id="stagingEdition" label="Edition">
-                  <Input id="stagingEdition" placeholder="e.g. 8th" value={stagingEdition} onChange={(e) => setStagingEdition(e.target.value)} />
-                </FormField>
-                <FormField id="stagingType" label="Staging Type">
-                  <Select value={stagingType} onValueChange={setStagingType}>
-                    <SelectTrigger id="stagingType"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="clinical">Clinical</SelectItem>
-                      <SelectItem value="pathological">Pathological</SelectItem>
-                      <SelectItem value="restaging">Restaging</SelectItem>
-                      <SelectItem value="recurrence">Recurrence</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </FormField>
-              </div>
-              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <FormField id="stageGroup" label="Stage Group">
-                  <Input id="stageGroup" placeholder="e.g. IIIA" value={stageGroup} onChange={(e) => setStageGroup(e.target.value)} />
-                </FormField>
-                <FormField id="tCategory" label="T Category">
-                  <Input id="tCategory" placeholder="e.g. T2" value={tCategory} onChange={(e) => setTCategory(e.target.value)} />
-                </FormField>
-                <FormField id="nCategory" label="N Category">
-                  <Input id="nCategory" placeholder="e.g. N1" value={nCategory} onChange={(e) => setNCategory(e.target.value)} />
-                </FormField>
-                <FormField id="mCategory" label="M Category">
-                  <Input id="mCategory" placeholder="e.g. M0" value={mCategory} onChange={(e) => setMCategory(e.target.value)} />
-                </FormField>
-              </div>
+              <StagingFields value={staging} onChange={setStaging} cancerType={selectedDiagnosis?.cancer_type} />
             </FormSection>
 
             <FormSection icon={CalendarDays} title="Date & Status" description="When the assessment was made and whether it is current">
@@ -192,6 +136,7 @@ export default function NewStagingPage() {
               </FormField>
             </FormSection>
 
+            <FormError error={createStaging.error} fallback="The staging could not be saved. Try again." />
             <FormActions onCancel={back} busy={createStaging.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createStaging.isPending} className="gap-2">
                 <Save className="h-4 w-4" />

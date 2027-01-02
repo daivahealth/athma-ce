@@ -11,6 +11,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { FormError } from '@/plugins/oncology/components/shared';
 import { PageHeader } from '@/components/ui/page-header';
 import { Breadcrumb } from '@/components/layout/breadcrumb';
 import { FIELD_CONTROL, FormActions, FormField, FormSection } from '@/components/forms/form-layout';
@@ -181,9 +182,9 @@ export default function NewDiagnosisPage() {
 
   const isValid = selectedPatient && cancerType && primarySite && diagnosisDate;
 
-  const handleSubmit = async () => {
+  const handleSubmit = () => {
     if (!isValid) return;
-    await createDiagnosis.mutateAsync({
+    createDiagnosis.mutate({
       patientId: selectedPatient!.id,
       cancerType,
       primarySite,
@@ -204,8 +205,7 @@ export default function NewDiagnosisPage() {
       candidateSources: fromCandidate
         ? candidate!.evidence.map((e) => ({ sourceType: e.sourceType, sourceId: e.sourceId }))
         : undefined,
-    } as Record<string, unknown>);
-    back();
+    } as Record<string, unknown>, { onSuccess: back });
   };
 
   return (
@@ -497,7 +497,8 @@ export default function NewDiagnosisPage() {
               </FormField>
             </FormSection>
 
-            <FormActions onCancel={back} busy={createDiagnosis.isPending}>
+            <FormError error={createDiagnosis.error} />
+        <FormActions onCancel={back} busy={createDiagnosis.isPending}>
               <Button onClick={handleSubmit} disabled={!isValid || createDiagnosis.isPending} className="gap-2">
                 <Save className="h-4 w-4" />
                 {createDiagnosis.isPending ? 'Saving...' : 'Add to Registry'}
